@@ -109,7 +109,7 @@ commit it.
 | Min gap between requests | `0.2` s | `SUNDHED_MIN_INTERVAL` env (pacing/backoff guard) |
 | Poll interval | off (one-shot) | `--interval SECONDS` (e.g. `1800`) |
 | Refetch all details | off (cached) | `--full` |
-| Alert on changed too | off (new only) | `--notify-changes` |
+| Alert only on new items | off (new + changed alerted) | `--new-only` |
 | macOS notification | off | `--alert` / `--notify` |
 
 ## 4.4 Running
@@ -140,7 +140,7 @@ Cron (recommended for always-on):
 - **macOS notification**: `--alert` (or `--notify`).
 - **Slack-style webhook**: `--webhook URL` or `SUNDHED_ALERT_WEBHOOK` (POST `{"text": ...}`).
 - **Log**: every alert appended to `monitor/alerts.jsonl`.
-- Default: alert only on **NEW** items; add `--notify-changes` to include changed items.
+- Default: alert on **NEW + CHANGED** items; `--new-only` restricts to NEW items only.
 
 ## 6. What is monitored
 
@@ -152,8 +152,17 @@ pathology (`/api/v1/pathology`), radiology descriptions
 (`/api/v1/billedbeskrivelse/undersoegelse`), journal meta (`/api/v3/ejournal`),
 note lists (`/api/v3/ejournal/notes`) and note texts (`/api/v1/ejournal/note`).
 
+Extra per-person features (discovered from the Android APK): dentist
+(`/api/v1/dentist/dentistSelection`, `/api/v1/dentist/hasRegistered`), own GP
+(`/api/v1/minbehandler`), referrals (`/api/v1/referrals`), prescription
+dispensings (`/api/v1/prescriptionDispensings`), CAVE/allergies (`/api/v2/cave`),
+organ donation (`/api/v1/registerOrganDonation`), consent
+(`/api/v1/consent/userconsent`).
+
 App config (not per person): `/api/v2/featureflags/2`, `/api/v1/forceupdate`,
 `/api/v1/promotions`, `/api/v1/news`.
+
+Production cron runs on `tb2.srv1.dk` (`~/sundhed`, every 30 min via flock).
 
 ## 7. Troubleshooting
 

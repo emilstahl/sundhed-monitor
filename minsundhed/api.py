@@ -2,7 +2,8 @@
 from concurrent.futures import ThreadPoolExecutor
 
 from .auth import api
-from .config import (APP_VERSION, H_APPT, H_CORE, H_LOGIN, H_MED, H_TL, H_VACC)
+from .config import (APP_VERSION, H_APPT, H_BEHANDLERE, H_CONSENT, H_CORE,
+                     H_DENTIST, H_HENV, H_LOGIN, H_MED, H_ORGAN, H_TL, H_VACC)
 from .errors import ApiError, LoginRequired, RetryNeeded
 
 
@@ -45,6 +46,55 @@ def live_people(sess):
         if it.get("id"):
             people[it["id"]] = (it.get("personName") or {}).get("full") or it.get("id")
     return logged_in, people, delegates
+
+
+def _flatten_items(items):
+    out = {}
+    for i, it in enumerate(items or []):
+        k = it.get("id") if isinstance(it, dict) else None
+        out[str(k or i)] = it
+    return out
+
+
+def _safe(errors, label, fn):
+    """Run an optional endpoint; keep auth/retry exceptions, swallow other API errors."""
+    try:
+        return fn()
+    except (LoginRequired, RetryNeeded):
+        raise
+    except ApiError as e:
+        errors.append((label, str(e)[:120]))
+        return {"_error": "unavailable"}
+
+
+def fetch_extra(sess, errors):
+    """Extra features discovered from the Android APK: dentist, GP, referrals,
+    prescription dispensings, CAVE allergies, organ donation, consent."""
+    out = {}
+
+    def dentist():
+        return {
+            "dentistSelection": api(sess, H_DENTIST, "/api/v1/dentist/dentistSelection"),
+            "hasRegistered": api(sess, H_DENTIST, "/api/v1/dentist/hasRegistered"),
+        }
+    out["dentist"] = _safe(errors, "dentist", dentist)
+    out["minbehandler"] = _safe(errors, "minbehandler",
+                                lambda: {"organisation": (api(sess, H_BEHANDLERE, "/api/v1/minbehandler") or {}).get("organisation")})
+    out["referrals"] = _safe(errors, "referrals",
+                             lambda: _flatten_items((api(sess, H_HENV, "/api/v1/referrals") or {}).get("referrals")))
+    out["prescription_dispensings"] = _safe(
+        errors, "prescriptionDispensings",
+        lambda: _flatten_items((api(sess, H_MED, "/api/v1/prescriptionDispensings") or {}).get("prescriptionDispensings")))
+
+    def cave():
+        items = (api(sess, H_TL, "/api/v2/cave") or {}).get("cave") or []
+        return {f"{it.get('dato', '')}|{str(it.get('beskrivelse', ''))[:40]}": it for it in items if isinstance(it, dict)}
+    out["cave"] = _safe(errors, "cave", cave)
+    out["organdonation"] = _safe(errors, "organdonation",
+                                 lambda: {"status": api(sess, H_ORGAN, "/api/v1/registerOrganDonation")})
+    out["consent"] = _safe(errors, "consent",
+                           lambda: {"consent": api(sess, H_CONSENT, "/api/v1/consent/userconsent")})
+    return out
 
 
 def fetch_config(sess):
@@ -219,8 +269,6 @@ def fetch_person(sess, user_id, display_name, cache, workers, full=False):
                               lambda jid=jid, nid=nid: api(sess, H_TL, "/api/v1/ejournal/note",
                                                            {"journalid": jid, "noteid": nid})))
     results.update(_run_jobs(note_jobs, cache, workers, full, sess, seq0, errors))
-    if errors:
-        print(f"  ({len(errors)} detail fetch error(s), skipped: {errors[0][0][:40]})")
 
     sections["biochemistry"] = {k.split(":", 1)[1]: v for k, v in results.items() if k.startswith("biochem:")}
     sections["microbiology"] = {k.split(":", 1)[1]: v for k, v in results.items() if k.startswith("microbil:")}
@@ -242,4 +290,7 @@ def fetch_person(sess, user_id, display_name, cache, workers, full=False):
     sections["journal_notes"] = jn
     sections["journal_note_texts"] = {"%s:%s" % (k.split(":")[1], k.split(":", 2)[2]): v
                                       for k, v in results.items() if k.startswith("note:")}
+    sections.update(fetch_extra(sess, errors))
+    if errors:
+        print(f"  ({len(errors)} detail fetch error(s), skipped: {errors[0][0][:40]})")
     return sections

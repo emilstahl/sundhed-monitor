@@ -294,10 +294,22 @@ def _monitor_once(args, base, mon):
 
     # switch back to the owner so the session is left as it was
     if owner_id:
-        try:
-            switch_user(sess, owner_id, people)
-        except Exception as e:
-            print(f"warning: could not switch back to {owner_id}: {e}")
+        for _ in range(2):
+            try:
+                switch_user(sess, owner_id, people)
+                break
+            except LoginRequired:
+                # session died/refreshed: owner id is per-login, refresh + look it up again
+                try:
+                    refresh_session(sess, base)
+                    logged_in2, people, _delegates = live_people(sess)
+                    persist_people(base, logged_in2, people)
+                    owner_id = (logged_in2 or {}).get("id") or owner_id
+                except LoginRequired:
+                    break
+            except Exception as e:
+                print(f"warning: could not switch back to {owner_id}: {e}")
+                break
 
     report_file = save_report(mon, ts, report_lines)
     say(f"\nReport: {report_file}")
@@ -347,8 +359,10 @@ def build_parser():
     ap.add_argument("--interval", type=int, default=0, help="repeat every N seconds")
     ap.add_argument("--notify", "--alert", dest="alert", action="store_true",
                     help="also macOS notification on new items (alerts.jsonl + ntfy always on)")
+    ap.add_argument("--new-only", action="store_true",
+                    help="alert only on NEW items (default: NEW + CHANGED items)")
     ap.add_argument("--notify-changes", action="store_true",
-                    help="also alert on changed (not just new) items")
+                    help="(kept for compatibility; changed items are alerted by default now)")
     ap.add_argument("--webhook", default=None,
                     help="POST Slack-style {\"text\": ...} to this URL on new items (or env SUNDHED_ALERT_WEBHOOK)")
     ap.add_argument("--ntfy", default=None,

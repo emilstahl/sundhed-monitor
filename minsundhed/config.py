@@ -18,6 +18,11 @@ H_VACC = "minsundhedvaccination.app.sundhed.dk"
 H_LOGIN = "mobillogin.app.sundhed.dk"
 H_CORE = "minsundhedcore.app.sundhed.dk"
 H_LOGIN_SVC = "mobilloginservice.app.sundhed.dk"
+H_DENTIST = "minsundheddentist.app.sundhed.dk"
+H_BEHANDLERE = "minsundhedbehandlere.app.sundhed.dk"
+H_HENV = "minsundhedhenvisning.app.sundhed.dk"
+H_ORGAN = "minsundhedorgandonation.app.sundhed.dk"
+H_CONSENT = "minsundhedconsent.app.sundhed.dk"
 
 # Alert defaults
 DEFAULT_NTFY_TOPIC = ""  # set via --ntfy, SUNDHED_NTFY_TOPIC or monitor/alert_config.json
@@ -40,6 +45,13 @@ SECTIONS = [
     ("radiology", "Røntgen/scanner (liste)"),
     ("radiology_details", "Røntgen/scanner (beskrivelse)"),
     ("timeline_all", "Tidslinje (alt)"),
+    ("dentist", "Tandlæge"),
+    ("minbehandler", "Egen læge"),
+    ("referrals", "Henvisninger"),
+    ("prescription_dispensings", "Apotekudleveringer"),
+    ("cave", "CAVE / allergier"),
+    ("organdonation", "Organdonation"),
+    ("consent", "Samtykke"),
 ]
 
 # App-level config sections (not per person)

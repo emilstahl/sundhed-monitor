@@ -31,12 +31,14 @@ Full guide (captures, MitID re-login, cron, ntfy/webhook, troubleshooting): [SET
   (`LabResult`/`Ejournal`/`Radiology`/all, paginated) and detail documents
   (biochemistry, microbiology, pathology, radiology descriptions, journal meta,
   note lists, note texts). Details cached by `lastUpdated`; `--full` overrides.
+- Extra features from the Android APK: dentist, own GP (`minbehandler`),
+  referrals, prescription dispensings, CAVE/allergies, organ donation, consent.
 - Fetches app config: feature flags, force-update, promotions, news.
 - Auto-refresh of the 15-minute session via the captured refresh token; on
   session reset mid-run re-reads live IDs, re-switches and retries.
 - Diff per section: NEW / REMOVED / CHANGED with field-level diffs; reports kept
   forever in `monitor/reports/`, snapshots in `monitor/snapshots/`.
-- Alerts on NEW items: ntfy.sh, optional macOS notification, Slack-style webhook,
+- Alerts on NEW + CHANGED items: ntfy.sh, optional macOS notification, Slack-style webhook,
   and `monitor/alerts.jsonl`.
 
 ## Security notes

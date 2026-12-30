@@ -54,6 +54,8 @@ def entity_label(section, key, item):
             parts.append(str(date))
         t = (item.get("title") or item.get("overskrift")
              or (item.get("undersoegelse") or {}).get("undersoegelseNavn")
+             or (item.get("organisation") or {}).get("navn")
+             or item.get("beskrivelse")
              or item.get("fullName"))
         # detail documents without a title: derive one from their content
         if not t and isinstance(item.get("info"), dict):

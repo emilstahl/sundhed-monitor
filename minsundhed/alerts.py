@@ -89,9 +89,9 @@ def build_alert_lines(items):
 
 
 def fire_alerts(mon, new_items, changes_only_items, args, base=None):
-    """Alert on NEW items (added). --notify-changes adds changed items too."""
+    """Alert on NEW items + CHANGED items (default). --new-only restricts to NEW."""
     items = list(new_items)
-    if getattr(args, "notify_changes", False):
+    if not getattr(args, "new_only", False):
         items += list(changes_only_items)
     if not items:
         return 0
