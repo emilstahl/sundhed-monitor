@@ -30,9 +30,12 @@ def resolve_alert_choices(args, base=None):
 
 
 def notify_macos(title, message):
+    """Desktop notification; values passed as osascript argv, never interpolated."""
+    script = ("on run argv\n"
+              "  display notification (item 2 of argv) with title (item 1 of argv)\n"
+              "end run")
     try:
-        subprocess.run(["osascript", "-e",
-                        f'display notification {json.dumps(message)} with title {json.dumps(title)}'],
+        subprocess.run(["osascript", "-e", script, str(title)[:100], str(message)[:300]],
                        check=False, timeout=10,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception:
@@ -97,8 +100,10 @@ def fire_alerts(mon, new_items, changes_only_items, args, base=None):
 
     record = {"at": datetime.now().astimezone().isoformat(timespec="seconds"), "items": items}
     try:
-        with open(Path(mon) / "alerts.jsonl", "a") as f:
+        p = Path(mon) / "alerts.jsonl"
+        with open(p, "a") as f:
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        os.chmod(p, 0o600)
     except Exception:
         pass
 

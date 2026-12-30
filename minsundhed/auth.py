@@ -81,6 +81,10 @@ def build_session(base_dir, capture_file=None):
     best_creds = sess if sess.get("session_guid") else None
     best_refresh = sess if sess.get("refresh_token") else None
     for cf in cap_files:
+        try:
+            os.chmod(cf, 0o600)
+        except Exception:
+            pass
         info = parse_chlz(cf)
         cr = info.get("creds")
         if cr and cr.get("session_guid"):

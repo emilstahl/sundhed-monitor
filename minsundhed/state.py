@@ -8,14 +8,19 @@ def monitor_dir(base):
     return Path(base) / "monitor"
 
 
+def _chmod(path, mode):
+    try:
+        os.chmod(path, mode)
+    except Exception:
+        pass
+
+
 def ensure_monitor_dirs(base):
     mon = monitor_dir(base)
     for sub in ("state", "reports", "cache", "snapshots", "captures"):
         (mon / sub).mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(mon, 0o700)
-    except Exception:
-        pass
+        _chmod(mon / sub, 0o700)
+    _chmod(mon, 0o700)
     return mon
 
 
@@ -36,6 +41,7 @@ def load_state(mon, slug):
 def save_state(mon, slug, obj):
     p = Path(mon) / "state" / f"{slug}.json"
     p.write_text(json.dumps(obj, ensure_ascii=False))
+    _chmod(p, 0o600)
 
 
 def load_cache(mon, slug):
@@ -54,7 +60,10 @@ def save_cache(mon, slug, cache):
 def save_snapshot(mon, slug, ts, obj):
     snap_dir = Path(mon) / "snapshots" / slug
     snap_dir.mkdir(parents=True, exist_ok=True)
-    (snap_dir / f"{ts}.json").write_text(json.dumps(obj, ensure_ascii=False))
+    _chmod(snap_dir, 0o700)
+    p = snap_dir / f"{ts}.json"
+    p.write_text(json.dumps(obj, ensure_ascii=False))
+    _chmod(p, 0o600)
 
 
 def load_config_state(mon):
@@ -62,17 +71,21 @@ def load_config_state(mon):
 
 
 def save_config_state(mon, obj):
-    (Path(mon) / "state" / "_config.json").write_text(json.dumps(obj, ensure_ascii=False))
+    p = Path(mon) / "state" / "_config.json"
+    p.write_text(json.dumps(obj, ensure_ascii=False))
+    _chmod(p, 0o600)
 
 
 def save_report(mon, ts, lines):
     p = Path(mon) / "reports" / f"changes-{ts}.md"
     p.write_text("\n".join(lines) + "\n")
+    _chmod(p, 0o600)
     return p
 
 
 def persist_people(base, logged_in, people):
     mon = monitor_dir(base)
     mon.mkdir(parents=True, exist_ok=True)
-    (mon / "people.json").write_text(
-        json.dumps({"logged_in": logged_in, "people": people}, ensure_ascii=False, indent=2))
+    p = mon / "people.json"
+    p.write_text(json.dumps({"logged_in": logged_in, "people": people}, ensure_ascii=False, indent=2))
+    _chmod(p, 0o600)

@@ -37,6 +37,22 @@ Full guide (captures, MitID re-login, cron, ntfy/webhook, troubleshooting): [SET
 - Alerts on NEW items: ntfy.sh, optional macOS notification, Slack-style webhook,
   and `monitor/alerts.jsonl`.
 
+## Security notes
+
+- This repo is public and holds **code only**. Session tokens, medical data,
+  captures and alert settings are never committed (`.gitignore`: `*.chlz*`, `monitor/`).
+- Runtime files are local and locked down: `monitor/` and subfolders `0700`,
+  `session.json` / `alert_config.json` / state / snapshots / reports / `alerts.jsonl`
+  `0600`; `.chlz` dumps are tightened to `0600` when read.
+- App client constants (`DEFAULT_API_KEY`, `LOGIN_SVC_API_KEY`) are the public
+  `Api-Key` headers baked into the Min Sundhed iOS app, not user secrets. Your
+  own credentials live only in `monitor/session.json` or env vars.
+- Your ntfy topic in `monitor/alert_config.json` is a shared secret (anyone with
+  the name can subscribe). Keep it local, rotate if leaked.
+- Reports/state contain personal health data — keep the folder local/encrypted;
+  never paste them into issues or commits.
+- `osascript` notifications pass text as argv (no shell/interpolation).
+
 ## Project layout
 
 ```
