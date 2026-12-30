@@ -15,7 +15,9 @@ python3 sundhed_monitor.py login       # read newest Charles .chlz dump, verify/
 python3 sundhed_monitor.py who         # list logged-in user + delegates
 python3 sundhed_monitor.py             # fetch all people + config, diff, alert on new items
 python3 sundhed_monitor.py --who alice,bob
+python3 sundhed_monitor.py status      # local state: people, snapshots, counts, alerts
 python3 sundhed_monitor.py --test-alert
+python3 -m unittest discover -s tests -v   # unit tests
 ```
 
 Configuration (what to fill in: `monitor/alert_config.json` ntfy topic / webhook, or
@@ -69,5 +71,6 @@ minsundhed/
   state.py           monitor/ layout and state/cache IO
   cli.py             argparse commands and monitor loop
 SETUP.md             setup, login, config values, cron, alerts, troubleshooting
+tests/               stdlib unittest suite (slugify, diff, alerts config, state)
 alert_config.example.json  template for monitor/alert_config.json (copy locally)
 ```

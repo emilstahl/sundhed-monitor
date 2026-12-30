@@ -120,6 +120,8 @@ python3 sundhed_monitor.py --who alice,bob       # subset
 python3 sundhed_monitor.py --who alice,bob --interval 1800   # poll every 30 min
 python3 sundhed_monitor.py --full               # ignore detail cache, refetch all
 python3 sundhed_monitor.py --summary-only       # no field-level diff lines
+python3 sundhed_monitor.py --quiet              # only errors/alerts on stdout
+python3 sundhed_monitor.py status               # local state + counts + last report
 ```
 
 Cron (recommended for always-on):

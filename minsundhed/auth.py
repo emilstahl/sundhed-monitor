@@ -56,11 +56,10 @@ def _backoff_sleep(attempt, base=0.8, cap=8.0):
 
 
 def save_session(base_dir, sess):
+    from .state import write_text_atomic
     sess_file = Path(base_dir) / "monitor" / "session.json"
     try:
-        (Path(base_dir) / "monitor").mkdir(parents=True, exist_ok=True)
-        sess_file.write_text(json.dumps(sess, ensure_ascii=False, indent=2))
-        os.chmod(sess_file, 0o600)
+        write_text_atomic(sess_file, json.dumps(sess, ensure_ascii=False, indent=2))
     except Exception:
         pass
 

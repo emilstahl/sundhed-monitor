@@ -1,7 +1,28 @@
 """Monitor folder layout and state/cache/report IO."""
 import json
 import os
+import tempfile
 from pathlib import Path
+
+
+def write_text_atomic(path, text, mode=0o600):
+    """Write file via tmp + os.replace so a crash never leaves a half-written JSON."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except Exception:
+            pass
+        raise
 
 
 def monitor_dir(base):
@@ -39,9 +60,7 @@ def load_state(mon, slug):
 
 
 def save_state(mon, slug, obj):
-    p = Path(mon) / "state" / f"{slug}.json"
-    p.write_text(json.dumps(obj, ensure_ascii=False))
-    _chmod(p, 0o600)
+    write_text_atomic(Path(mon) / "state" / f"{slug}.json", json.dumps(obj, ensure_ascii=False))
 
 
 def load_cache(mon, slug):
@@ -49,21 +68,14 @@ def load_cache(mon, slug):
 
 
 def save_cache(mon, slug, cache):
-    p = Path(mon) / "cache" / f"{slug}.json"
-    p.write_text(json.dumps(cache, ensure_ascii=False))
-    try:
-        os.chmod(p, 0o600)
-    except Exception:
-        pass
+    write_text_atomic(Path(mon) / "cache" / f"{slug}.json", json.dumps(cache, ensure_ascii=False))
 
 
 def save_snapshot(mon, slug, ts, obj):
     snap_dir = Path(mon) / "snapshots" / slug
     snap_dir.mkdir(parents=True, exist_ok=True)
     _chmod(snap_dir, 0o700)
-    p = snap_dir / f"{ts}.json"
-    p.write_text(json.dumps(obj, ensure_ascii=False))
-    _chmod(p, 0o600)
+    write_text_atomic(snap_dir / f"{ts}.json", json.dumps(obj, ensure_ascii=False))
 
 
 def load_config_state(mon):
@@ -71,21 +83,17 @@ def load_config_state(mon):
 
 
 def save_config_state(mon, obj):
-    p = Path(mon) / "state" / "_config.json"
-    p.write_text(json.dumps(obj, ensure_ascii=False))
-    _chmod(p, 0o600)
+    write_text_atomic(Path(mon) / "state" / "_config.json", json.dumps(obj, ensure_ascii=False))
 
 
 def save_report(mon, ts, lines):
     p = Path(mon) / "reports" / f"changes-{ts}.md"
-    p.write_text("\n".join(lines) + "\n")
-    _chmod(p, 0o600)
+    write_text_atomic(p, "\n".join(lines) + "\n")
     return p
 
 
 def persist_people(base, logged_in, people):
     mon = monitor_dir(base)
     mon.mkdir(parents=True, exist_ok=True)
-    p = mon / "people.json"
-    p.write_text(json.dumps({"logged_in": logged_in, "people": people}, ensure_ascii=False, indent=2))
-    _chmod(p, 0o600)
+    write_text_atomic(mon / "people.json",
+                      json.dumps({"logged_in": logged_in, "people": people}, ensure_ascii=False, indent=2))

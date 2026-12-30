@@ -46,6 +46,7 @@ def deep_diff(a, b, path="", out=None, limit=25):
 
 
 def entity_label(section, key, item):
+    """Human label for a diff entity, used in reports and alerts."""
     if isinstance(item, dict):
         parts = []
         date = item.get("_date_header")
@@ -54,13 +55,35 @@ def entity_label(section, key, item):
         t = (item.get("title") or item.get("overskrift")
              or (item.get("undersoegelse") or {}).get("undersoegelseNavn")
              or item.get("fullName"))
+        # detail documents without a title: derive one from their content
+        if not t and isinstance(item.get("info"), dict):
+            ts = (item.get("info") or {}).get("proevetagningstidspunkt")
+            if ts:
+                parts.append(str(ts)[:16].replace("T", " "))
+            if "resultater" in item:  # biochemistry
+                names = [a.get("analysetype", {}).get("titel") for grp in item.get("resultater", [])
+                         for a in grp.get("analyseResultater", [])]
+                names = [n for n in names if n]
+                if names:
+                    t = ", ".join(names[:3]) + (f" (+{len(names)-3})" if len(names) > 3 else "")
+            elif "resultat" in item:  # microbiology
+                unders = [u.get("navn") for u in ((item.get("resultat") or {}).get("undersoegelser") or [])]
+                unders = [u for u in unders if u]
+                if unders:
+                    t = ", ".join(unders[:2])
+        if not t and "sygehusNavn" in item:  # ejournal detail
+            t = " | ".join(x for x in (item.get("sygehusNavn"), item.get("afdelingNavn"),
+                                       item.get("diagnoseNavn")) if x) or None
+        if not t and isinstance(item.get("notaterEpikriserList"), list):  # note list
+            n = len(item["notaterEpikriserList"])
+            t = f"{n} note(s)"
         if t:
             parts.append(str(t))
         sub = item.get("subtitle") or item.get("dato")
         if sub and str(sub) != str(t):
             parts.append(str(sub))
         if parts:
-            return " | ".join(p[:100] for p in parts)
+            return " | ".join(p[:100] for p in parts) or str(key)
     return str(key)
 
 

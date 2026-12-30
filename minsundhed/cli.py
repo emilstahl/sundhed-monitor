@@ -1,5 +1,6 @@
 """Command line entrypoint and the monitor loop."""
 import argparse
+import json
 import os
 import sys
 import time
@@ -86,6 +87,61 @@ def cmd_who(args):
     return 0
 
 
+def cmd_status(args):
+    """Show local state: monitored people, last snapshot time, counts, alerts."""
+    base = Path(args.base_dir) if args.base_dir else BASE_DIR
+    mon = monitor_dir(base)
+    state_dir = mon / "state"
+    print(f"base: {base}")
+    print(f"monitor dir: {mon} ({'exists' if mon.exists() else 'missing'})")
+    if (mon / "session.json").exists():
+        try:
+            sess = json.loads((mon / "session.json").read_text())
+            print(f"session: guid={str(sess.get('session_guid'))[:8]}.. "
+                  f"captured_at={sess.get('captured_at')} refresh_token={'yes' if sess.get('refresh_token') else 'no'}")
+        except Exception:
+            print("session: unreadable")
+    else:
+        print("session: none (run login)")
+    cfg = mon / "alert_config.json"
+    if cfg.exists():
+        try:
+            ac = json.loads(cfg.read_text())
+            print(f"alerts: ntfy_topic={'set' if ac.get('ntfy_topic') else 'not set'} "
+                  f"webhook={'set' if ac.get('webhook') else 'not set'}")
+        except Exception:
+            print("alerts: unreadable")
+    else:
+        print("alerts: no monitor/alert_config.json (env/CLI flags only)")
+    if state_dir.exists():
+        for p in sorted(state_dir.glob("*.json")):
+            if p.name.startswith("_"):
+                continue
+            try:
+                st = json.loads(p.read_text())
+                secs = st.get("sections") or {}
+                counts = {k: len(v) for k, v in secs.items() if v}
+                print(f"person {st.get('person', {}).get('name', p.stem)} ({p.stem}): "
+                      f"captured_at={st.get('captured_at')} "
+                      + ", ".join(f"{k}={n}" for k, n in counts.items()))
+            except Exception:
+                print(f"person {p.stem}: unreadable state")
+        cfg_state = state_dir / "_config.json"
+        if cfg_state.exists():
+            try:
+                cs = json.loads(cfg_state.read_text())
+                ff = (cs.get("sections") or {}).get("featureflags") or {}
+                print(f"config: captured_at={cs.get('captured_at')} featureflags={ff}")
+            except Exception:
+                pass
+    reports = sorted((mon / "reports").glob("changes-*.md")) if (mon / "reports").exists() else []
+    alerts = mon / "alerts.jsonl"
+    n_alerts = sum(1 for _ in alerts.open()) if alerts.exists() else 0
+    print(f"reports: {len(reports)}" + (f" (latest {reports[-1].name})" if reports else ""))
+    print(f"alerts logged: {n_alerts}")
+    return 0
+
+
 # --------------------------------------------------------------------------
 # monitor
 # --------------------------------------------------------------------------
@@ -112,7 +168,7 @@ def _fetch_one(args, sess, base, slug, uid, name, cache, people, owner_id):
             sw = switch_user(sess, uid, people)
             su = sw.get("selectedUser") or {}
             actual_name = (su.get("name") or {}).get("full") or name
-            if attempt == 0:
+            if attempt == 0 and not getattr(args, "quiet", False):
                 print(f"[{slug}] fetching as {actual_name} ...")
             sections = fetch_person(sess, uid, actual_name, cache, args.workers, full=args.full)
             return sections, actual_name, uid, name, owner_id
@@ -141,6 +197,10 @@ def _monitor_once(args, base, mon):
     if not targets:
         raise SystemExit("No people to monitor")
     owner_id = (logged_in or {}).get("id")
+
+    def say(*a, **k):
+        if not getattr(args, "quiet", False):
+            print(*a, **k)
 
     now = datetime.now().astimezone()
     ts = now.strftime("%Y%m%d-%H%M%S")
@@ -174,7 +234,7 @@ def _monitor_once(args, base, mon):
         if prev is None:
             line = (f"[{slug}] baseline saved: " +
                     ", ".join(f"{sec}={n}" for sec, n in counts.items() if n))
-            print(line)
+            say(line)
             report_lines.append(line)
         else:
             diff = compute_diff(prev.get("sections") or {}, sections)
@@ -189,7 +249,7 @@ def _monitor_once(args, base, mon):
                                    prev.get("captured_at", "?"), diff,
                                    summary_only=args.summary_only)
             for ln in lines:
-                print(ln)
+                say(ln)
             report_lines.extend(lines)
             all_changes += n
             if n:
@@ -207,7 +267,7 @@ def _monitor_once(args, base, mon):
                     ", ".join(f"{k}={v}" for k, v in (cfg.get("featureflags") or {}).items()) +
                     f" forceupdate={cfg.get('forceupdate')} promotions={len(cfg.get('promotions') or {})}"
                     f" news={len(cfg.get('news') or {})}")
-            print(line)
+            say(line)
             report_lines.append(line)
         else:
             cdiff = compute_diff(prev_cfg.get("sections") or {}, cfg, CONFIG_SECTIONS)
@@ -222,7 +282,7 @@ def _monitor_once(args, base, mon):
                                      prev_cfg.get("captured_at", "?"), cdiff,
                                      summary_only=args.summary_only, sections_spec=CONFIG_SECTIONS)
             for ln in clines:
-                print(ln)
+                say(ln)
             report_lines.extend(clines)
             all_changes += cn
             if cn:
@@ -240,7 +300,7 @@ def _monitor_once(args, base, mon):
             print(f"warning: could not switch back to {owner_id}: {e}")
 
     report_file = save_report(mon, ts, report_lines)
-    print(f"\nReport: {report_file}")
+    say(f"\nReport: {report_file}")
     fire_alerts(mon, new_items, changed_items, args, base=base)
     return 0
 
@@ -275,8 +335,8 @@ def cmd_monitor(args):
 def build_parser():
     ap = argparse.ArgumentParser(description="Min Sundhed change monitor")
     ap.add_argument("command", nargs="?", default="monitor",
-                    choices=["monitor", "login", "who"],
-                    help="monitor (default), login (re-read capture + verify session), who (list people)")
+                    choices=["monitor", "login", "who", "status"],
+                    help="monitor (default), login (re-read capture + verify session), who (list people), status (local state)")
     ap.add_argument("--who", default="all",
                     help="comma list: all (default, logged-in + delegations), or first names/slugs")
     ap.add_argument("--capture-file", "--capture", dest="capture_file", default=None,
@@ -312,4 +372,6 @@ def main(argv=None):
         return cmd_login(args)
     if args.command == "who":
         return cmd_who(args)
+    if args.command == "status":
+        return cmd_status(args)
     return cmd_monitor(args)
