@@ -1,11 +1,31 @@
 """Person slug helpers and --who resolution."""
+import re
+import unicodedata
+
+# Characters that Unicode NFKD does not decompose to ASCII letters
+_TRANSLIT = str.maketrans({
+    "æ": "ae", "ø": "oe", "å": "aa", "ä": "a", "ö": "o", "ü": "u",
+    "ß": "ss", "œ": "oe", "ð": "d", "þ": "th", "ł": "l", "đ": "d",
+    "ı": "i", "ñ": "n", "ç": "c", "é": "e", "è": "e", "ê": "e", "ë": "e",
+    "á": "a", "à": "a", "â": "a", "ã": "a", "í": "i", "î": "i", "ï": "i",
+    "ó": "o", "ô": "o", "õ": "o", "ú": "u", "ù": "u", "û": "u", "ý": "y",
+    "ÿ": "y", "š": "s", "ž": "z", "č": "c", "ř": "r", "ě": "e", "ů": "u",
+})
 
 
 def slugify(name):
-    s = (name or "").lower()
-    for a, b in (("æ", "ae"), ("ø", "oe"), ("å", "aa"), ("ä", "a"), ("ö", "o"), ("ü", "u")):
-        s = s.replace(a, b)
-    s = "".join(c if c.isalnum() else "-" for c in s).strip("-")
+    """ASCII-safe slug: 'Ane Kirstine Pedersen' -> 'ane-kirstine-pedersen'.
+
+    Handles Unicode: NFKD decomposition + transliteration table for characters
+    that don't decompose (æ, ø, å, ß, ð, ł, ...), drops remaining accents,
+    replaces any non-alphanumeric run with a single '-'.
+    Keeps existing slugs stable (æ->ae, ø->oe, å->aa, ö->o ...).
+    """
+    s = (name or "").strip().lower().translate(_TRANSLIT)
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    s = s.encode("ascii", "ignore").decode("ascii")
+    s = re.sub(r"[^a-z0-9]+", "-", s).strip("-")
     return s or "person"
 
 
