@@ -54,7 +54,64 @@ refresh token itself is invalidated (new MitID login, long idle, security logout
 Env overrides: `SUNDHED_SESSION_GUID`, `SUNDHED_SS_PID`, `SUNDHED_API_KEY`,
 `SUNDHED_REFRESH_TOKEN`.
 
-## 4. Running
+## 4. Configuration — what to fill in
+
+Everything personal lives in **untracked** files (`.gitignore` excludes `*.chlz*`
+and `monitor/`). Nothing here needs editing in the code.
+
+### 4.1 Session (filled automatically)
+
+You do not type these by hand — `login` extracts them from the newest `.chlz` dump
+and saves `monitor/session.json` (chmod 600):
+
+| Field | Where it comes from |
+|---|---|
+| `api_key` | `Api-Key` request header in the dump (default app key used if absent) |
+| `session_guid` | `Session-Guid` request header in the dump |
+| `ss_pid` / `cookie` | `Cookie: ss-pid=...` request header in the dump |
+| `refresh_token` | JSON body of `POST /api/v4/session` in the dump |
+| `login_api_key` | `Api-Key` from that `/api/v4/session` request |
+
+Optional env overrides if you already have fresh values (skip the dump):
+`SUNDHED_SESSION_GUID`, `SUNDHED_SS_PID`, `SUNDHED_API_KEY`, `SUNDHED_REFRESH_TOKEN`.
+Precedence: env > newest dump > saved `monitor/session.json`.
+
+### 4.2 Alerts — fill this in
+
+Copy `alert_config.example.json` to `monitor/alert_config.json` (local, untracked) and
+set your values:
+
+```json
+{
+  "ntfy_topic": "your-ntfy-topic-here",
+  "webhook": ""
+}
+```
+
+| Key | Fill in with | Example |
+|---|---|---|
+| `ntfy_topic` | your ntfy.sh topic name (push target `https://ntfy.sh/<topic>`) | `my-unique-topic-1234` |
+| `webhook` | optional Slack-style webhook URL; POSTs `{"text": "..."}` on new items | `https://hooks.slack.com/...` |
+
+Leave `webhook` empty (`""`) if unused. Set `ntfy_topic` to `none` to disable ntfy.
+Precedence: CLI flag / env > `monitor/alert_config.json` > nothing:
+`--ntfy TOPIC` / `SUNDHED_NTFY_TOPIC`, `--webhook URL` / `SUNDHED_ALERT_WEBHOOK`.
+The ntfy topic is a shared secret (anyone who knows the name can subscribe) — never
+commit it.
+
+### 4.3 Optional settings
+
+| Setting | Default | How to change |
+|---|---|---|
+| Which people | `all` = logged-in user + delegates | `--who alice,bob` (first name or slug) |
+| Where state/captures live | project folder | `--base-dir DIR` |
+| Parallel detail fetches | `3` | `--workers N` |
+| Poll interval | off (one-shot) | `--interval SECONDS` (e.g. `1800`) |
+| Refetch all details | off (cached) | `--full` |
+| Alert on changed too | off (new only) | `--notify-changes` |
+| macOS notification | off | `--alert` / `--notify` |
+
+## 4.4 Running
 
 ```sh
 python3 sundhed_monitor.py                      # everyone + config, alerts on new items

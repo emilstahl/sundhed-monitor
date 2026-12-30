@@ -18,6 +18,8 @@ python3 sundhed_monitor.py --who alice,bob
 python3 sundhed_monitor.py --test-alert
 ```
 
+Configuration (what to fill in: `monitor/alert_config.json` ntfy topic / webhook, or
+env vars): see [SETUP.md § Configuration](SETUP.md#4-configuration--what-to-fill-in).
 Full guide (captures, MitID re-login, cron, ntfy/webhook, troubleshooting): [SETUP.md](SETUP.md).
 
 ## Features
@@ -50,5 +52,6 @@ minsundhed/
   alerts.py          ntfy / webhook / macOS / alerts.jsonl
   state.py           monitor/ layout and state/cache IO
   cli.py             argparse commands and monitor loop
-SETUP.md             setup, login, cron, alerts, troubleshooting
+SETUP.md             setup, login, config values, cron, alerts, troubleshooting
+alert_config.example.json  template for monitor/alert_config.json (copy locally)
 ```
