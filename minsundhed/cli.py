@@ -282,7 +282,7 @@ def build_parser():
     ap.add_argument("--capture-file", "--capture", dest="capture_file", default=None,
                     help="specific Charles Proxy .chlz dump to read the session from")
     ap.add_argument("--base-dir", default=None, help="folder with .chlz dumps and monitor/ (default: project folder)")
-    ap.add_argument("--workers", type=int, default=3, help="parallel detail fetches (default 3)")
+    ap.add_argument("--workers", type=int, default=2, help="parallel detail fetches (default 2)")
     ap.add_argument("--full", action="store_true", help="refetch all detail documents, ignore cache")
     ap.add_argument("--interval", type=int, default=0, help="repeat every N seconds")
     ap.add_argument("--notify", "--alert", dest="alert", action="store_true",

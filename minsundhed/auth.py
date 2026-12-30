@@ -1,6 +1,7 @@
 """Session storage, refresh flow and the low-level HTTP client."""
 import json
 import os
+import random
 import threading
 import time
 import urllib.error
@@ -14,6 +15,44 @@ from .config import (APP_UA, BASE_DIR, DEFAULT_API_KEY, H_LOGIN_SVC,
 from .errors import ApiError, LoginRequired
 
 _SESSION_LOCK = threading.Lock()
+_RATE_LOCK = threading.Lock()
+_LAST_REQUEST_AT = [0.0]
+_COOLDOWN_UNTIL = [0.0]
+
+
+def _min_interval():
+    """Minimum gap between HTTP requests (seconds) to avoid burst-triggered 500/logout."""
+    try:
+        return max(0.0, float(os.environ.get("SUNDHED_MIN_INTERVAL", "0.2")))
+    except Exception:
+        return 0.2
+
+
+def _pace():
+    """Global request pacing + shared cooldown after server-side errors."""
+    gap = _min_interval()
+    while True:
+        wait = 0.0
+        with _RATE_LOCK:
+            now = time.monotonic()
+            target = max(_LAST_REQUEST_AT[0] + gap, _COOLDOWN_UNTIL[0])
+            if now >= target:
+                _LAST_REQUEST_AT[0] = now
+                return
+            wait = target - now
+        time.sleep(min(wait, 0.25))
+
+
+def _cooldown(seconds):
+    with _RATE_LOCK:
+        _COOLDOWN_UNTIL[0] = max(_COOLDOWN_UNTIL[0], time.monotonic() + seconds)
+
+
+def _backoff_sleep(attempt, base=0.8, cap=8.0):
+    """Exponential backoff with jitter: 0.8, 1.6, 3.2 ... capped, +-30%."""
+    delay = min(cap, base * (2 ** max(0, attempt - 1)))
+    delay *= 0.7 + random.random() * 0.6
+    time.sleep(delay)
 
 
 def save_session(base_dir, sess):
@@ -147,52 +186,92 @@ def refresh_session(sess, base_dir=None):
     return sess
 
 
+def _http_once(url, headers, method, timeout=45):
+    """Single HTTP request -> parsed JSON, raises urllib HTTPError on status errors."""
+    data = b"" if method == "POST" else None
+    if method == "POST":
+        headers = dict(headers)
+        headers["Content-Length"] = "0"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read()
+    return json.loads(raw.decode("utf-8-sig"))
+
+
 def api(sess, host, path, params=None, method="GET", base_dir=None, _retry=True):
     """Authenticated JSON request against a Min Sundhed host.
 
-    On 401/403 tries the refresh token once and retries; 5xx GET retried once.
+    Pacing: global min gap between requests (SUNDHED_MIN_INTERVAL, default 0.2 s)
+    plus a brief shared cooldown when the server answers 5xx.
+
+    Retries (up to 3 attempts for transient errors):
+      - 401/403: use the refresh token once (global sequence bump -> higher layer
+        re-switches the person if needed), then retry with the new session.
+      - 429: respect Retry-After (or backoff) and retry.
+      - 5xx / network timeout: exponential backoff + jitter, shared cooldown, retry.
+      - other 4xx: fail immediately (ApiError).
     """
     url = f"https://{host}{path}"
     if params:
         url += "?" + urllib.parse.urlencode(params)
-    headers = {
-        "Accept": "*/*",
-        "Accept-Language": "da-DK",
-        "Api-Key": sess["api_key"],
-        "Session-Guid": sess["session_guid"],
-        "Cookie": sess["cookie"],
-        "User-Agent": APP_UA,
-        "Content-Type": "application/json; charset=UTF-8",
-        "Cache-Control": "no-store, no-cache",
-        "Pragma": "no-cache",
-        "Expires": "0",
-        "Connection": "keep-alive",
-    }
-    data = None
-    if method == "POST":
-        data = b""
-        headers["Content-Length"] = "0"
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=45) as r:
-            raw = r.read()
-        return json.loads(raw.decode("utf-8-sig"))
-    except urllib.error.HTTPError as e:
-        body = e.read()[:300].decode("utf-8", "replace")
-        if e.code in (401, 403):
-            if _retry and sess.get("refresh_token"):
-                with _SESSION_LOCK:
-                    old = sess.get("session_guid")
-                    # another thread may already have refreshed
-                    refresh_session(sess, base_dir)
-                if sess.get("session_guid") != old:
-                    return api(sess, host, path, params, method, base_dir, _retry=False)
-            raise LoginRequired(f"HTTP {e.code} from {host}{path}: {body}")
-        if e.code >= 500 and method == "GET" and _retry:
-            time.sleep(0.6)
-            return api(sess, host, path, params, method, base_dir, _retry=False)
-        raise ApiError(f"HTTP {e.code} from {host}{path}: {body}")
-    except LoginRequired:
-        raise
-    except Exception as e:
-        raise ApiError(f"{url}: {e}")
+    attempts = 3 if _retry else 1
+    refreshed = False
+    last_body = ""
+    for attempt in range(1, attempts + 1):
+        _pace()
+        headers = {
+            "Accept": "*/*",
+            "Accept-Language": "da-DK",
+            "Api-Key": sess["api_key"],
+            "Session-Guid": sess["session_guid"],
+            "Cookie": sess["cookie"],
+            "User-Agent": APP_UA,
+            "Content-Type": "application/json; charset=UTF-8",
+            "Cache-Control": "no-store, no-cache",
+            "Pragma": "no-cache",
+            "Expires": "0",
+            "Connection": "keep-alive",
+        }
+        try:
+            return _http_once(url, headers, method)
+        except urllib.error.HTTPError as e:
+            last_body = e.read()[:300].decode("utf-8", "replace")
+            code = e.code
+            if code in (401, 403):
+                # 403 can be "logged off for security reasons" - same handling
+                if not refreshed and sess.get("refresh_token"):
+                    refreshed = True
+                    with _SESSION_LOCK:
+                        old = sess.get("session_guid")
+                        try:
+                            refresh_session(sess, base_dir)
+                        except LoginRequired:
+                            raise
+                    if sess.get("session_guid") != old:
+                        time.sleep(0.3)
+                        continue  # retry with refreshed session
+                raise LoginRequired(f"HTTP {code} from {host}{path}: {last_body}")
+            if code == 429:
+                ra = e.headers.get("Retry-After") if e.headers else None
+                try:
+                    delay = float(ra)
+                except Exception:
+                    delay = 1.5 * attempt
+                time.sleep(min(delay, 15))
+                continue
+            if code >= 500:
+                _cooldown(1.5)
+                if attempt < attempts:
+                    _backoff_sleep(attempt)
+                    continue
+                raise ApiError(f"HTTP {code} from {host}{path}: {last_body}")
+            raise ApiError(f"HTTP {code} from {host}{path}: {last_body}")
+        except LoginRequired:
+            raise
+        except Exception as e:
+            # network errors / timeouts / bad JSON
+            if attempt < attempts:
+                _backoff_sleep(attempt)
+                continue
+            raise ApiError(f"{url}: {e}")
+    raise ApiError(f"HTTP error after {attempts} attempt(s) from {host}{path}: {last_body[:120]}")

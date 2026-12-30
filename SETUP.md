@@ -105,7 +105,8 @@ commit it.
 |---|---|---|
 | Which people | `all` = logged-in user + delegates | `--who alice,bob` (first name or slug) |
 | Where state/captures live | project folder | `--base-dir DIR` |
-| Parallel detail fetches | `3` | `--workers N` |
+| Parallel detail fetches | `2` | `--workers N` |
+| Min gap between requests | `0.2` s | `SUNDHED_MIN_INTERVAL` env (pacing/backoff guard) |
 | Poll interval | off (one-shot) | `--interval SECONDS` (e.g. `1800`) |
 | Refetch all details | off (cached) | `--full` |
 | Alert on changed too | off (new only) | `--notify-changes` |
@@ -155,7 +156,11 @@ App config (not per person): `/api/v2/featureflags/2`, `/api/v1/forceupdate`,
 ## 7. Troubleshooting
 
 - `LOGIN REQUIRED` / `LOGIN FAILED` → follow section 3 (new capture + `login`).
-- `500` on a detail item → auto-retried once; persistent failure is logged and skipped.
+- `500` / timeout / network error → exponential backoff + jitter (3 attempts), shared cooldown
+  while other workers pause; persistent failure is logged and skipped. `429` respects
+  `Retry-After`. Requests are paced globally (default 0.2 s gap) to avoid burst-triggered
+  500s / security logout. `401`/`403` refresh the session once and retry; a refresh
+  mid-fetch triggers re-switch + whole-person retry.
 - Session refreshed mid-fetch → script re-reads live people IDs, re-switches and retries.
 - Journal timestamps: timeline `lastUpdated` is UTC (`Z`), journal/note `dato` is local
   (+01/+02); journal entry shows last update, not start.
