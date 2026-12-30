@@ -1,7 +1,7 @@
 # Min Sundhed monitor
 
 Change monitor for the Danish Min Sundhed app API (`*.app.sundhed.dk`), built from
-captured app traffic (`.chlz`). Fetches what the app fetches, for the logged-in
+Charles Proxy dumps (`.chlz`). Fetches what the app fetches, for the logged-in
 user and every person with a power of attorney (delegation), stores normalized
 snapshots and reports/alters on what changed. Python stdlib only.
 
@@ -11,7 +11,7 @@ snapshots and reports/alters on what changed. Python stdlib only.
 ## Quick start
 
 ```sh
-python3 sundhed_monitor.py login       # read newest .chlz capture, verify/refresh session
+python3 sundhed_monitor.py login       # read newest Charles .chlz dump, verify/refresh session
 python3 sundhed_monitor.py who         # list logged-in user + delegates
 python3 sundhed_monitor.py             # fetch all people + config, diff, alert on new items
 python3 sundhed_monitor.py --who alice,bob
@@ -42,7 +42,7 @@ sundhed_monitor.py   CLI entrypoint (calls minsundhed.cli:main)
 minsundhed/
   config.py          hosts, constants, section definitions
   errors.py          LoginRequired / ApiError / RetryNeeded
-  captures.py        .chlz parsing (creds, refresh token, people)
+  captures.py        Charles Proxy .chlz parsing (creds, refresh token, people)
   auth.py            session.json, refresh flow, HTTP client
   api.py             endpoint wrappers + fetch_person pipeline
   diff.py            canonical JSON diff and report rendering

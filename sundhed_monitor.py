@@ -5,7 +5,7 @@ The implementation lives in the `minsundhed` package next to this file:
 
     minsundhed/config.py     constants, API hosts, diff sections
     minsundhed/errors.py     exception types
-    minsundhed/captures.py   .chlz capture parsing
+    minsundhed/captures.py   Charles Proxy .chlz dump parsing
     minsundhed/auth.py       session storage, token refresh, HTTP client
     minsundhed/api.py        endpoint wrappers + per-person fetch pipeline
     minsundhed/diff.py       snapshot diff / report rendering

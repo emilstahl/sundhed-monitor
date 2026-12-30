@@ -4,7 +4,7 @@
 
 - macOS or Linux, Python 3.9+ (stdlib only, no pip installs).
 - Min Sundhed app on the phone logged in with MitID.
-- A capture proxy on the phone that exports `.chlz` files (the proxy tool you already use).
+- Charles Proxy exports (`.chlz` capture dumps) from the phone.
 - Optional: `osascript` for macOS desktop notifications.
 
 ## 2. Folder layout
@@ -14,7 +14,7 @@ sundhed_monitor.py       CLI entrypoint
 minsundhed/              implementation package
   config.py              hosts, constants, diff sections
   errors.py              LoginRequired / ApiError / RetryNeeded
-  captures.py            .chlz parser (creds + refresh token + people)
+  captures.py            Charles Proxy .chlz parser (creds + refresh token + people)
   auth.py                session.json, token refresh, HTTP client
   api.py                 endpoint wrappers + per-person fetch
   diff.py                snapshot diff and report rendering
@@ -45,7 +45,7 @@ The refresh token comes from a capture of `POST /api/v4/session`. Only when the
 refresh token itself is invalidated (new MitID login, long idle, security logout):
 
 1. Open Min Sundhed on the phone, log in with MitID.
-2. Open one screen through the capture proxy and export the `.chlz` file into
+2. Open one screen through Charles Proxy and export the `.chlz` dump into
    `~/sundhed/` (or `monitor/captures/`), or pass `--capture-file /path/file.chlz`.
 3. `python3 sundhed_monitor.py login`
    → re-reads newest capture, refreshes if needed, prints logged-in user + delegates.

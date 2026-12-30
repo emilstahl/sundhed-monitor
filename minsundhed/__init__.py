@@ -3,7 +3,7 @@
 Modules:
     config    constants, API hosts, diff section definitions
     errors    exception types
-    captures  .chlz capture parsing
+    captures  Charles Proxy .chlz dump parsing
     auth      session storage, refresh flow and HTTP client
     api       Min Sundhed endpoint wrappers and per-person fetch
     diff      snapshot comparison and report rendering

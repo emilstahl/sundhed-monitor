@@ -26,7 +26,7 @@ def print_login_help(base):
     print(
         "\nHow to refresh the login:\n"
         f"  1. Open the Min Sundhed app on the phone and log in with MitID.\n"
-        f"  2. Open one screen through your capture proxy and save/export the .chlz file into {base}\n"
+        f"  2. Open one screen through Charles Proxy and save/export the .chlz dump into {base}\n"
         f"     (or pass --capture-file /path/file.chlz).\n"
         f"  3. Run: python3 {Path(sys.argv[0]).name} login\n"
         f"  4. Then run the monitor again.\n")
@@ -280,8 +280,8 @@ def build_parser():
     ap.add_argument("--who", default="all",
                     help="comma list: all (default, logged-in + delegations), or first names/slugs")
     ap.add_argument("--capture-file", "--capture", dest="capture_file", default=None,
-                    help="specific .chlz capture file to read the session from")
-    ap.add_argument("--base-dir", default=None, help="folder with .chlz captures and monitor/ (default: project folder)")
+                    help="specific Charles Proxy .chlz dump to read the session from")
+    ap.add_argument("--base-dir", default=None, help="folder with .chlz dumps and monitor/ (default: project folder)")
     ap.add_argument("--workers", type=int, default=3, help="parallel detail fetches (default 3)")
     ap.add_argument("--full", action="store_true", help="refetch all detail documents, ignore cache")
     ap.add_argument("--interval", type=int, default=0, help="repeat every N seconds")

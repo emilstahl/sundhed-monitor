@@ -1,4 +1,4 @@
-"""Parse .chlz traffic captures (zip of *-meta.json / *-req.json / *-res.json).
+"""Parse Charles Proxy .chlz dumps (zip of *-meta.json / *-req.json / *-res.json).
 
 Extracts:
   - session credentials (Api-Key, Session-Guid, cookie ss-pid)
@@ -23,7 +23,7 @@ def _parse_cookie(cookie):
 
 
 def parse_chlz(path):
-    """Extract credentials, refresh token and people from a .chlz capture."""
+    """Extract credentials, refresh token and people from a Charles Proxy .chlz dump."""
     out = {"creds": None, "refresh": None, "people": {}, "logged_in": None}
     try:
         z = zipfile.ZipFile(path)
