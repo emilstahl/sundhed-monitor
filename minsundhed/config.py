@@ -52,6 +52,7 @@ SECTIONS = [
     ("cave", "CAVE / allergier"),
     ("organdonation", "Organdonation"),
     ("consent", "Samtykke"),
+    ("health_persons", "Sundhedspersoner (AutReg)"),
 ]
 
 # App-level config sections (not per person)

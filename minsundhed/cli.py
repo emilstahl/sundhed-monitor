@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .alerts import fire_alerts, resolve_alert_choices, send_test_alert
+from .autreg import extract_caregivers, health_persons_section, resolve_name
 from .api import (fetch_config, fetch_person, live_people, switch_user)
 from .auth import build_session, refresh_session
 from .config import BASE_DIR, CONFIG_SECTIONS, DEFAULT_NTFY_TOPIC, SECTIONS
@@ -142,6 +143,54 @@ def cmd_status(args):
     return 0
 
 
+def cmd_autreg(args):
+    """Look up healthcare persons from notes in local state against AutReg."""
+    import time as _time
+    base = Path(args.base_dir) if args.base_dir else BASE_DIR
+    mon = monitor_dir(base)
+    state_dir = mon / "state"
+    cache_file = mon / "cache" / "_autreg.json"
+    cache = {}
+    if cache_file.exists():
+        try:
+            cache = json.loads(cache_file.read_text())
+        except Exception:
+            cache = {}
+    since = args.since or ""
+    for p in sorted(state_dir.glob("*.json")):
+        if p.name.startswith("_"):
+            continue
+        try:
+            st = json.loads(p.read_text())
+        except Exception:
+            continue
+        secs = dict(st.get("sections") or {})
+        if since:
+            secs["journal_note_texts"] = {k: v for k, v in (secs.get("journal_note_texts") or {}).items()
+                                          if (v.get("dato") or "") >= since}
+            secs["radiology_details"] = {k: v for k, v in (secs.get("radiology_details") or {}).items()
+                                         if (((v.get("undersoegelse") or {}).get("undersoegelseDato") or "") >= since)}
+        cg = extract_caregivers(secs)
+        if not cg:
+            continue
+        print(f"\n## {st.get('person', {}).get('name') or p.stem}"
+              + (f" (since {since})" if since else "") + f": {len(cg)} names")
+        for name, info in sorted(cg.items()):
+            r = resolve_name(name, cache)
+            ms = "; ".join(f"{m['name']} | {m['profession']} | {m['status']} [{m['match']}]"
+                           for m in r.get("matches") or [])
+            print(f"  {name} [{','.join(info['titles']) or '-'}] -> "
+                  f"{'FOUND' if r.get('found') else 'NOT FOUND'} {ms}")
+            _time.sleep(0.05)
+    try:
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text(json.dumps(cache, ensure_ascii=False))
+        os.chmod(cache_file, 0o600)
+    except Exception:
+        pass
+    return 0
+
+
 # --------------------------------------------------------------------------
 # monitor
 # --------------------------------------------------------------------------
@@ -222,6 +271,10 @@ def _monitor_once(args, base, mon):
             continue
 
         save_cache(mon, slug, cache)
+        try:
+            sections["health_persons"] = health_persons_section(sections, mon)
+        except Exception as e:
+            print(f"[{slug}] health_persons enrichment error: {e}")
         cur = {
             "person": {"id": uid, "name": actual_name, "slug": slug},
             "captured_at": now.isoformat(timespec="seconds"),
@@ -347,8 +400,8 @@ def cmd_monitor(args):
 def build_parser():
     ap = argparse.ArgumentParser(description="Min Sundhed change monitor")
     ap.add_argument("command", nargs="?", default="monitor",
-                    choices=["monitor", "login", "who", "status"],
-                    help="monitor (default), login (re-read capture + verify session), who (list people), status (local state)")
+                    choices=["monitor", "login", "who", "status", "autreg"],
+                    help="monitor, login, who, status, autreg (look up note authors in AutReg)")
     ap.add_argument("--who", default="all",
                     help="comma list: all (default, logged-in + delegations), or first names/slugs")
     ap.add_argument("--capture-file", "--capture", dest="capture_file", default=None,
@@ -368,6 +421,7 @@ def build_parser():
     ap.add_argument("--ntfy", default=None,
                     help="ntfy.sh topic for alerts (env SUNDHED_NTFY_TOPIC, or monitor/alert_config.json; 'none' disables)")
     ap.add_argument("--test-alert", action="store_true", help="send one test alert to configured channels and exit")
+    ap.add_argument("--since", default=None, help="autreg command: only notes since YYYY-MM-DD")
     ap.add_argument("--summary-only", action="store_true", help="do not print field-level diffs")
     ap.add_argument("--quiet", action="store_true", help="shh")
     return ap
@@ -388,4 +442,6 @@ def main(argv=None):
         return cmd_who(args)
     if args.command == "status":
         return cmd_status(args)
+    if args.command == "autreg":
+        return cmd_autreg(args)
     return cmd_monitor(args)

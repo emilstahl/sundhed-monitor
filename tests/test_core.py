@@ -9,6 +9,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from minsundhed.alerts import resolve_alert_choices
+from minsundhed.autreg import _match_score, extract_caregivers
 from minsundhed.diff import compute_diff, deep_diff, entity_label, render_diff
 from minsundhed.people import resolve_people, slugify
 from minsundhed.state import load_state, save_state, write_text_atomic
@@ -123,6 +124,34 @@ class TestState(unittest.TestCase):
             self.assertEqual(load_state(Path(d), "missing"), None)
             save_state(Path(d), "p", {"k": [1, 2]})
             self.assertEqual(load_state(Path(d), "p"), {"k": [1, 2]})
+
+
+class TestAutregMatch(unittest.TestCase):
+    def test_match(self):
+        it = {"column1": "Mats Jacob Hermansson", "column2": "Lindberg"}
+        self.assertEqual(_match_score("Mats Lindberg", it), 1)
+        it2 = {"column1": "Dorthe", "column2": "Lorenzen"}
+        self.assertEqual(_match_score("Dorthe Lorenzen", it2), 2)
+        it3 = {"column1": "Agata", "column2": "Zaluska-Jablonska"}
+        self.assertEqual(_match_score("Jablonska Agata", it3), 1)
+        self.assertEqual(_match_score("Nobody Here", it2), 0)
+
+    def test_extract_caregivers(self):
+        secs = {
+            "journal_note_texts": {
+                "a": {"behandlerNavn": "Mats Lindberg", "behandlerTitel": "Overlæge", "registreretAf": "Mats Lindberg"},
+                "b": {"behandlerNavn": "System", "behandlerTitel": None, "registreretAf": "*KM*"},
+                "c": {"behandlerNavn": "Dorthe Lorenzen", "behandlerTitel": "Sygeplejerske", "registreretAf": "Susanne Keller Hansen"},
+            },
+            "radiology_details": {"r": {"undersoegelse": {"svarLaege": "Jablonska Agata"}}},
+        }
+        cg = extract_caregivers(secs)
+        self.assertIn("Mats Lindberg", cg)
+        self.assertIn("Dorthe Lorenzen", cg)
+        self.assertIn("Susanne Keller Hansen", cg)
+        self.assertIn("Jablonska Agata", cg)
+        self.assertNotIn("System", cg)
+        self.assertNotIn("*KM*", cg)
 
 
 if __name__ == "__main__":

@@ -33,6 +33,9 @@ Full guide (captures, MitID re-login, cron, ntfy/webhook, troubleshooting): [SET
   note lists, note texts). Details cached by `lastUpdated`; `--full` overrides.
 - Extra features from the Android APK: dentist, own GP (`minbehandler`),
   referrals, prescription dispensings, CAVE/allergies, organ donation, consent.
+- Healthcare persons from journal notes/radiology (`behandlerNavn`, `registreretAf`,
+  `svarLaege`) resolved against AutReg (autregweb.stps.dk) into a monitored
+  `health_persons` section; `python3 sundhed_monitor.py autreg --since YYYY-MM-DD`.
 - Fetches app config: feature flags, force-update, promotions, news.
 - Auto-refresh of the 15-minute session via the captured refresh token; on
   session reset mid-run re-reads live IDs, re-switches and retries.

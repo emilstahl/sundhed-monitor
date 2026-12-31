@@ -162,7 +162,11 @@ organ donation (`/api/v1/registerOrganDonation`), consent
 App config (not per person): `/api/v2/featureflags/2`, `/api/v1/forceupdate`,
 `/api/v1/promotions`, `/api/v1/news`.
 
-Production cron runs on `tb2.srv1.dk` (`~/sundhed`, every 30 min via flock).
+Health persons: every run extracts caregiver names from journal notes/radiology
+and resolves them against AutReg (autregweb.stps.dk public search, cached 30 days
+in `monitor/cache/_autreg.json`); results land in the `health_persons` section.
+CLI: `python3 sundhed_monitor.py autreg [--since YYYY-MM-DD]`.
+
 
 ## 7. Troubleshooting
 
