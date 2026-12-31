@@ -171,14 +171,31 @@ def refresh_session(sess, base_dir=None):
         "Expires": "0",
     }
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            j = json.loads(r.read().decode("utf-8-sig"))
-    except urllib.error.HTTPError as e:
-        b = e.read()[:300].decode("utf-8", "replace")
-        raise LoginRequired(f"refresh failed: HTTP {e.code} {b}")
-    except Exception as e:
-        raise ApiError(f"session refresh failed: {e}")
+    j = None
+    last_err = None
+    for attempt in range(1, 4):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                j = json.loads(r.read().decode("utf-8-sig"))
+            break
+        except urllib.error.HTTPError as e:
+            b = e.read()[:300].decode("utf-8", "replace")
+            # 5xx / 429 from the refresh endpoint are transient (seen: sporadic HTTP 500)
+            if e.code >= 500 or e.code == 429:
+                last_err = f"HTTP {e.code} {b}"
+                if attempt < 3:
+                    time.sleep(1.0 * attempt)
+                    continue
+                raise ApiError(f"session refresh transient failure after {attempt} attempts: {last_err}")
+            raise LoginRequired(f"refresh failed: HTTP {e.code} {b}")
+        except Exception as e:
+            last_err = str(e)
+            if attempt < 3:
+                time.sleep(1.0 * attempt)
+                continue
+            raise ApiError(f"session refresh failed: {last_err}")
+    if not j:
+        raise ApiError(f"session refresh failed: {last_err}")
     sg = j.get("sessionGuid")
     if not sg:
         raise LoginRequired(f"refresh returned no sessionGuid: {str(j)[:200]}")

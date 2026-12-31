@@ -196,9 +196,16 @@ def cmd_autreg(args):
 # --------------------------------------------------------------------------
 
 def _refresh_people(sess, base, slug, name, owner_id):
-    """After a session refresh/reset: get fresh people and re-locate the person by slug."""
-    refresh_session(sess, base)
-    logged_in, people, _delegates = live_people(sess)
+    """After a session refresh/reset: get fresh people ids and re-locate the person by slug.
+
+    api() already refreshes the session on 401/403, so first just re-read userinfo/fuldmagt
+    (ids are per-login). Only if that session is still invalid refresh explicitly once.
+    """
+    try:
+        logged_in, people, _delegates = live_people(sess)
+    except LoginRequired:
+        refresh_session(sess, base)
+        logged_in, people, _delegates = live_people(sess)
     persist_people(base, logged_in, people)
     owner_id = (logged_in or {}).get("id") or owner_id
     matches = [(k, v) for k, v in people.items() if slugify(v) == slug]
@@ -223,7 +230,8 @@ def _fetch_one(args, sess, base, slug, uid, name, cache, people, owner_id):
             return sections, actual_name, uid, name, owner_id
         except (RetryNeeded, LoginRequired) as e:
             try:
-                print(f"[{slug}] session {'refreshed' if isinstance(e, RetryNeeded) else 'reset'}, retrying ...")
+                if not getattr(args, "quiet", False):
+                    print(f"[{slug}] session {'refreshed' if isinstance(e, RetryNeeded) else 'reset'}, retrying ...")
                 uid, name, logged_in, people, owner_id = _refresh_people(sess, base, slug, name, owner_id)
             except LoginRequired:
                 raise
