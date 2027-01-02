@@ -7,17 +7,20 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from .alerts import fire_alerts, resolve_alert_choices, send_test_alert
+from .alerts import (flush_alerts, queue_alerts, resolve_alert_choices, send_ntfy,
+                     send_test_alert, send_webhook)
 from .autreg import extract_caregivers, health_persons_section, resolve_name
 from .api import (fetch_config, fetch_person, live_people, switch_user)
 from .auth import build_session, refresh_session
 from .config import BASE_DIR, CONFIG_SECTIONS, DEFAULT_NTFY_TOPIC, SECTIONS
-from .diff import compute_diff, entity_label, render_diff
+from .diff import (compute_diff, entity_label, keep_history,
+                   rekey_journals, drop_unresolved_journals, render_diff, HISTORY_SECTIONS)
 from .errors import ApiError, LoginRequired, RetryNeeded
 from .people import resolve_people, slugify
 from .state import (ensure_monitor_dirs, load_cache, load_config_state,
                     load_state, monitor_dir, persist_people, save_cache,
-                    save_config_state, save_report, save_snapshot, save_state)
+                    save_config_state, save_report, save_snapshot, save_state,
+                    log, write_text_atomic)
 
 
 # --------------------------------------------------------------------------
@@ -210,11 +213,12 @@ def _refresh_people(sess, base, slug, name, owner_id):
     owner_id = (logged_in or {}).get("id") or owner_id
     matches = [(k, v) for k, v in people.items() if slugify(v) == slug]
     if not matches:
-        raise ApiError(f"person {name} vanished after session refresh")
+        raise ApiError(f"person {name} vanished after session refresh "
+                       f"(list had: {', '.join(map(str, people.values())) or 'nobody'})")
     return matches[0][0], matches[0][1], logged_in, people, owner_id
 
 
-def _fetch_one(args, sess, base, slug, uid, name, cache, people, owner_id):
+def _fetch_one(args, sess, base, slug, uid, name, cache, people, owner_id, counts):
     """Switch to the person and fetch all sections, retrying on session refresh/reset."""
     logged_in = None
     actual_name = name
@@ -226,19 +230,20 @@ def _fetch_one(args, sess, base, slug, uid, name, cache, people, owner_id):
             actual_name = (su.get("name") or {}).get("full") or name
             if attempt == 0 and not getattr(args, "quiet", False):
                 print(f"[{slug}] fetching as {actual_name} ...")
-            sections = fetch_person(sess, uid, actual_name, cache, args.workers, full=args.full)
+            sections = fetch_person(sess, uid, actual_name, cache, args.workers, full=args.full, counts=counts)
             return sections, actual_name, uid, name, owner_id
         except (RetryNeeded, LoginRequired) as e:
+            last_err = f"session reset {attempt + 1}x: {e}"
             try:
-                if not getattr(args, "quiet", False):
-                    print(f"[{slug}] session {'refreshed' if isinstance(e, RetryNeeded) else 'reset'}, retrying ...")
+                log("ERROR", slug, f"{last_err}; retrying")
                 uid, name, logged_in, people, owner_id = _refresh_people(sess, base, slug, name, owner_id)
-            except LoginRequired:
-                raise
+            except ApiError as e2:  # e.g. person vanished: skip them, not the whole run
+                last_err = e2
+                break
         except ApiError as e:
             last_err = e
             break
-    print(f"[{slug}] API error: {last_err}")
+    log("UNCERTAIN", slug, f"not checked this run: {last_err}")
     return None, actual_name, uid, name, owner_id
 
 
@@ -267,6 +272,7 @@ def _monitor_once(args, base, mon):
     changed_people = []
     new_items = []
     changed_items = []
+    skipped = []
 
     for uid, name in targets:
         slug = slugify(name)
@@ -274,22 +280,44 @@ def _monitor_once(args, base, mon):
         prev = load_state(mon, slug)
 
         sections, actual_name, uid, name, owner_id = _fetch_one(
-            args, sess, base, slug, uid, name, cache, people, owner_id)
+            args, sess, base, slug, uid, name, cache, people, owner_id,
+            (prev or {}).get("counts")
+            or {k: {"full": len(v)} for k, v in ((prev or {}).get("sections") or {}).items()
+                if k in ("labs", "journals", "radiology", "timeline_all")})
         if sections is None:
+            skipped.append(slug)
             continue
 
         save_cache(mon, slug, cache)
+        counts_now = sections.pop("_counts", {})
+        old = (prev or {}).get("sections") or {}
+        rekey_journals(old, sections)
+        for sec, val in list(sections.items()):
+            if isinstance(val, dict) and "_error" in val:
+                log("UNCERTAIN", slug, f"{sec} unavailable, keeping previous data")
+                sections[sec] = old.get(sec) or {}
+        if prev is not None:
+            n = drop_unresolved_journals(old, sections)
+            if n:
+                log("UNCERTAIN", slug, f"{n} new journal(s) without detail, retrying next run")
+            keep_history(old, sections)
         try:
-            sections["health_persons"] = health_persons_section(sections, mon)
+            # merged: a failed AutReg lookup must not drop (and later re-alert) a name
+            sections["health_persons"] = {**(old.get("health_persons") or {}),
+                                          **health_persons_section(sections, mon)}
         except Exception as e:
-            print(f"[{slug}] health_persons enrichment error: {e}")
+            log("ERROR", slug, f"health_persons enrichment: {e}")
+            sections["health_persons"] = old.get("health_persons") or {}
         cur = {
             "person": {"id": uid, "name": actual_name, "slug": slug},
             "captured_at": now.isoformat(timespec="seconds"),
             "sections": sections,
+            "counts": counts_now,
         }
-        save_snapshot(mon, slug, ts, cur)
-        save_state(mon, slug, cur)
+        diff = compute_diff(old, sections) if prev is not None else {}
+        if prev is None or diff:  # unchanged runs would only fill the disk
+            save_snapshot(mon, slug, ts, cur)
+        first_new, first_changed = len(new_items), len(changed_items)
 
         counts = {sec: len(sections.get(sec) or {}) for sec, _ in SECTIONS}
         if prev is None:
@@ -298,12 +326,12 @@ def _monitor_once(args, base, mon):
             say(line)
             report_lines.append(line)
         else:
-            diff = compute_diff(prev.get("sections") or {}, sections)
             for sec, d in diff.items():
                 for k in d["added"]:
                     new_items.append({"who": actual_name, "slug": slug, "section": sec, "key": k,
                                       "label": entity_label(sec, k, d["new"][k])})
-                for k in d["changed"]:
+                # health_persons counters change with every note: only new names matter
+                for k in ([] if sec == "health_persons" else d["changed"]):
                     changed_items.append({"who": actual_name, "slug": slug, "section": sec, "key": k,
                                           "label": entity_label(sec, k, d["new"][k])})
             lines, n = render_diff(actual_name, now.strftime("%Y-%m-%d %H:%M:%S"),
@@ -315,6 +343,8 @@ def _monitor_once(args, base, mon):
             all_changes += n
             if n:
                 changed_people.append((slug, n))
+        queue_alerts(mon, new_items[first_new:], changed_items[first_changed:], args)
+        save_state(mon, slug, cur)
         report_lines.append("")
 
     # ---- app-level config / feature flags (not per person) ----
@@ -322,7 +352,7 @@ def _monitor_once(args, base, mon):
     try:
         cfg = fetch_config(sess)
         cur_cfg = {"captured_at": now.isoformat(timespec="seconds"), "sections": cfg}
-        save_config_state(mon, cur_cfg)
+        first_new, first_changed = len(new_items), len(changed_items)
         if prev_cfg is None:
             line = ("[config] baseline saved: featureflags=" +
                     ", ".join(f"{k}={v}" for k, v in (cfg.get("featureflags") or {}).items()) +
@@ -348,6 +378,8 @@ def _monitor_once(args, base, mon):
             all_changes += cn
             if cn:
                 changed_people.append(("config", cn))
+        queue_alerts(mon, new_items[first_new:], changed_items[first_changed:], args)
+        save_config_state(mon, cur_cfg)
     except LoginRequired:
         raise
     except ApiError as e:
@@ -374,8 +406,35 @@ def _monitor_once(args, base, mon):
 
     report_file = save_report(mon, ts, report_lines)
     say(f"\nReport: {report_file}")
-    fire_alerts(mon, new_items, changed_items, args, base=base)
-    return 0
+    return 1 if skipped else 0
+
+
+OUTAGE_AFTER = 3  # failed runs in a row, ~30 min with the 10 min cron
+
+
+def track_outage(args, base, mon, error):
+    """One alert after OUTAGE_AFTER failed runs in a row, one on recovery."""
+    path = Path(mon) / "failures.json"
+    try:
+        st = json.loads(path.read_text())
+    except Exception:
+        st = {"count": 0, "alerted": False}
+    if not error and not st["count"] and not st["alerted"]:
+        return
+    st["count"] = st["count"] + 1 if error else 0
+    msg = None
+    if error and st["count"] >= OUTAGE_AFTER and not st["alerted"]:
+        msg = f"Min Sundhed monitor is failing ({st['count']} runs in a row): {error[:300]}"
+    elif not error and st["alerted"]:
+        msg = "Min Sundhed monitor recovered"
+    if msg:
+        topic, webhook = resolve_alert_choices(args, base)
+        sent = [send_ntfy(topic, "Min Sundhed: monitor status", msg, priority="high")] if topic else []
+        if webhook:
+            sent.append(send_webhook(webhook, msg))
+        if any(sent):  # otherwise try again next run
+            st["alerted"] = bool(error)
+    write_text_atomic(path, json.dumps(st))
 
 
 def cmd_monitor(args):
@@ -383,15 +442,20 @@ def cmd_monitor(args):
     mon = monitor_dir(base)
     ensure_monitor_dirs(base)
     while True:
+        error = None
         try:
             rc = _monitor_once(args, base, mon)
+            if rc:
+                error = "one or more people could not be checked"
         except LoginRequired as e:
-            print(f"LOGIN REQUIRED: {e}")
+            error, rc = f"login required: {e}", 2
+            log("ERROR", "run", error)
             print_login_help(base)
-            rc = 2
-        except ApiError as e:
-            print(f"API error: {e}")
-            rc = 1
+        except (Exception, SystemExit) as e:
+            error, rc = f"{type(e).__name__}: {e}", 1
+            log("ERROR", "run", error)
+        flush_alerts(mon, args, base=base)  # also after an aborted run
+        track_outage(args, base, mon, error)
         if not args.interval or args.interval <= 0:
             return rc
         print(f"Sleeping {args.interval}s until next check (Ctrl-C to stop)...")

@@ -11,3 +11,7 @@ class ApiError(Exception):
 
 class RetryNeeded(Exception):
     """Session was refreshed mid-fetch (user context reset) -> re-switch and retry person."""
+
+
+class AccessDenied(ApiError):
+    """401/403 while the session is still valid: no right to this data for this person."""

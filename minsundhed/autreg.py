@@ -16,6 +16,7 @@ import unicodedata
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from .state import log
 
 AUTREG_URL = "https://autregweb.stps.dk/api/search/GetSearchResults"
 AUTREG_CACHE_TTL_DAYS = 30
@@ -92,7 +93,8 @@ def resolve_name(name, cache, refresh_after_days=AUTREG_CACHE_TTL_DAYS):
             result["found"] = True
     except Exception as e:
         result["error"] = str(e)[:150]
-        return result  # do not cache transient errors
+        log("ERROR", "autreg", f"lookup failed: {result['error']}")
+        return entry or result  # stale answer beats a fake "not found"; errors are not cached
     cache[key] = result
     return result
 
@@ -140,6 +142,10 @@ def health_persons_section(sections, mon_dir, refresh_after_days=AUTREG_CACHE_TT
     out = {}
     for name, info in sorted(caregivers.items()):
         res = resolve_name(name, cache, refresh_after_days)
+        if res.get("error"):
+            res = resolve_name(name, cache, refresh_after_days)  # one retry
+        if res.get("error"):
+            continue
         out[name] = {
             "name": name,
             "titles": sorted(info["titles"]),

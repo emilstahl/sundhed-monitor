@@ -1,10 +1,13 @@
 """Min Sundhed endpoint wrappers and the per-person fetch pipeline."""
+import json
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 from .auth import api
 from .config import (APP_VERSION, H_APPT, H_BEHANDLERE, H_CONSENT, H_CORE,
                      H_DENTIST, H_HENV, H_LOGIN, H_MED, H_ORGAN, H_TL, H_VACC)
-from .errors import ApiError, LoginRequired, RetryNeeded
+from .errors import AccessDenied, ApiError, LoginRequired, RetryNeeded
+from .state import log
 
 
 # --------------------------------------------------------------------------
@@ -62,6 +65,9 @@ def _safe(errors, label, fn):
         return fn()
     except (LoginRequired, RetryNeeded):
         raise
+    except AccessDenied as e:
+        errors.append((label, str(e)[:120]))
+        return {}  # not "keep previous": earlier data here may be the owner's
     except ApiError as e:
         errors.append((label, str(e)[:120]))
         return {"_error": "unavailable"}
@@ -126,7 +132,7 @@ def fetch_timeline(sess, scope):
             params["scope"] = scope
         if nxt:
             params["nextDateEntry"] = nxt
-        j = api(sess, H_TL, "/api/v5/timeline", params or None)
+        j = need_dict(api(sess, H_TL, "/api/v5/timeline", params or None), "timeline")
         pages.append(j)
         nxt = j.get("nextDateEntry")
         if not nxt or nxt in seen:
@@ -173,6 +179,48 @@ def flatten_vaccinations(j):
     return out
 
 
+DROP_RETRIES = 2
+SHORT_RUNS_TO_ACCEPT = 6  # a list this short for ~1 h is a real removal
+
+
+def need_dict(j, what):
+    """A null / list body on HTTP 200 is a failure, not an empty result."""
+    if not isinstance(j, dict):
+        raise ApiError(f"{what}: unexpected {type(j).__name__} response")
+    return j
+
+
+def next_count(prev, got):
+    """Remember the last full size of a list: {"full": n, "short": runs in a row below it}."""
+    full, short = (prev or {}).get("full", 0), (prev or {}).get("short", 0)
+    if got >= full or short + 1 >= SHORT_RUNS_TO_ACCEPT:
+        return {"full": got, "short": 0}
+    return {"full": full, "short": short + 1}
+
+
+def fetch_list(sess, scope, known_count, who):
+    """Timeline list; re-fetch (and combine) while shorter than what we already know."""
+    pages = fetch_timeline(sess, scope)
+    items = flatten_timeline(pages)
+    for attempt in range(1, DROP_RETRIES + 1):
+        if len(items) >= known_count:
+            break
+        log("DROP", who, f"{scope or 'timeline'}: got {len(items)} of {known_count}, "
+            f"retry {attempt}/{DROP_RETRIES}")
+        time.sleep(3 * attempt)
+        try:
+            pages = fetch_timeline(sess, scope)
+        except ApiError as e:
+            log("ERROR", who, f"{scope or 'timeline'} retry failed: {e}")
+            continue
+        items.update(flatten_timeline(pages))
+    if len(items) < known_count:
+        fields = [{k: v for k, v in p.items() if k != "timeline"} for p in pages]
+        log("DROP", who, f"{scope or 'timeline'}: still {len(items)} of {known_count}; "
+            f"response fields {json.dumps(fields, ensure_ascii=False)[:600]}")
+    return items
+
+
 # --------------------------------------------------------------------------
 # per-person fetch
 # --------------------------------------------------------------------------
@@ -212,7 +260,10 @@ def _run_jobs(jobs, cache, workers, full, sess, seq0, errors):
         if not full and sig is not None and old is not None and old.get("sig") == sig:
             return key, old.get("data"), False, None
         try:
-            return key, fn(), True, None
+            data = fn()
+            if not data:  # never cache or overwrite good data with an empty body
+                raise ApiError("empty response")
+            return key, data, True, None
         except (LoginRequired, RetryNeeded):
             raise
         except ApiError as e:
@@ -232,14 +283,14 @@ def _run_jobs(jobs, cache, workers, full, sess, seq0, errors):
     return results
 
 
-def fetch_person(sess, user_id, display_name, cache, workers, full=False):
+def fetch_person(sess, user_id, display_name, cache, workers, full=False, counts=None):
     """Fetch everything for one person (session must be switched to user_id first)."""
     seq0 = sess.get("_refreshed_seq", 0)
     errors = []
     sections = {}
-    sections["appointments"] = flatten_appointments(
-        api(sess, H_APPT, "/api/v2/appointments", {"isPast": "false"}))
-    med = api(sess, H_MED, "/api/v2/medicinecard", {"isComplete": "false"})
+    sections["appointments"] = flatten_appointments(need_dict(
+        api(sess, H_APPT, "/api/v2/appointments", {"isPast": "false"}), "appointments"))
+    med = need_dict(api(sess, H_MED, "/api/v2/medicinecard", {"isComplete": "false"}), "medicinecard")
     sections["medicine"] = {str(it.get("id") or i): it for i, it in enumerate(med.get("items") or [])}
     sections["medicine_meta"] = {
         "version": med.get("medicineCardVersion"),
@@ -247,11 +298,13 @@ def fetch_person(sess, user_id, display_name, cache, workers, full=False):
         "drugAdmin": med.get("drugAdmin"),
         "invalid": med.get("medicinecardInvalid"),
     }
-    sections["vaccinations"] = flatten_vaccinations(
-        api(sess, H_VACC, "/api/v1/vaccinations/effectuated"))
+    sections["vaccinations"] = flatten_vaccinations(need_dict(
+        api(sess, H_VACC, "/api/v1/vaccinations/effectuated"), "vaccinations"))
     for scope, key in (("LabResult", "labs"), ("Ejournal", "journals"),
                        ("Radiology", "radiology"), (None, "timeline_all")):
-        sections[key] = flatten_timeline(fetch_timeline(sess, scope))
+        prev = (counts or {}).get(key)
+        sections[key] = fetch_list(sess, scope, (prev or {}).get("full", 0), display_name)
+        sections.setdefault("_counts", {})[key] = next_count(prev, len(sections[key]))
 
     # ---- detail documents (cached by id + signature) ----
     jobs = _detail_jobs(sess, sections)
@@ -291,6 +344,9 @@ def fetch_person(sess, user_id, display_name, cache, workers, full=False):
     sections["journal_note_texts"] = {"%s:%s" % (k.split(":")[1], k.split(":", 2)[2]): v
                                       for k, v in results.items() if k.startswith("note:")}
     sections.update(fetch_extra(sess, errors))
-    if errors:
-        print(f"  ({len(errors)} detail fetch error(s), skipped: {errors[0][0][:40]})")
+    # a refresh resets the selected person: anything fetched after it may be the owner's
+    if sess.get("_refreshed_seq", 0) != seq0:
+        raise RetryNeeded("session refreshed during fetch")
+    for label, err in errors:
+        log("ERROR", display_name, f"fetch {label[:60]}: {err}")
     return sections

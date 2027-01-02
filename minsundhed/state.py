@@ -2,6 +2,7 @@
 import json
 import os
 import tempfile
+from datetime import datetime
 from pathlib import Path
 
 
@@ -23,6 +24,11 @@ def write_text_atomic(path, text, mode=0o600):
         except Exception:
             pass
         raise
+
+
+def log(kind, who, detail):
+    """Timestamped DROP / ERROR / UNCERTAIN line; printed even with --quiet (cron.log)."""
+    print(f"{datetime.now().astimezone().isoformat(timespec='seconds')} {kind} [{who}] {detail}", flush=True)
 
 
 def monitor_dir(base):
@@ -55,8 +61,13 @@ def _read_json(path, default=None):
         return default
 
 
+def _read_state(path):
+    """None only if there is no file: a corrupt one must not become a silent new baseline."""
+    return json.loads(path.read_text()) if path.exists() else None
+
+
 def load_state(mon, slug):
-    return _read_json(Path(mon) / "state" / f"{slug}.json")
+    return _read_state(Path(mon) / "state" / f"{slug}.json")
 
 
 def save_state(mon, slug, obj):
@@ -79,7 +90,7 @@ def save_snapshot(mon, slug, ts, obj):
 
 
 def load_config_state(mon):
-    return _read_json(Path(mon) / "state" / "_config.json")
+    return _read_state(Path(mon) / "state" / "_config.json")
 
 
 def save_config_state(mon, obj):

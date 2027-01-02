@@ -103,6 +103,81 @@ def compute_diff(prev_sections, cur_sections, sections_spec=None):
     return res
 
 
+# medical history: entries don't get deleted, but the API intermittently returns partial lists
+HISTORY_SECTIONS = ("vaccinations", "labs", "biochemistry", "microbiology", "pathology",
+                    "journals", "journal_details", "journal_notes", "journal_note_texts",
+                    "radiology", "radiology_details", "timeline_all")
+
+
+def keep_history(prev_sections, cur_sections):
+    """Carry forward seen history entries, so a reappearing one isn't alerted as new."""
+    # ponytail: never forgets (replaced ids pile up); expire by last-seen if state gets large
+    for sec in HISTORY_SECTIONS:
+        cur_sections[sec] = {**(prev_sections.get(sec) or {}), **(cur_sections.get(sec) or {})}
+
+
+def _journal_ids(sections):
+    """Map per-version journal ids to a stable hospital|department|start key."""
+    ids = {}
+    for jid, d in (sections.get("journal_details") or {}).items():
+        if isinstance(d, dict) and d.get("datoFra"):
+            ids[d.get("id") or jid] = f"{d.get('sygehusNavn')}|{d.get('afdelingNavn')}|{d['datoFra']}"
+    # already re-keyed entries remember their latest real id (covers a failed detail fetch)
+    for key, rec in (sections.get("journals") or {}).items():
+        if rec.get("id") and rec["id"] != key:
+            ids[rec["id"]] = key
+    return ids
+
+
+def rekey_journals(prev_sections, cur_sections):
+    """The API issues new journal AND note ids on every journal update: re-key both runs."""
+    ids = {**_journal_ids(prev_sections), **_journal_ids(cur_sections)}
+    for sections in (prev_sections, cur_sections):
+        note_ids = {}  # "jid:noteid" -> stable note key
+        texts = sections.get("journal_note_texts") or {}
+        seen = {}
+        for old, n in sorted(texts.items(), key=lambda kv: canon({**kv[1], "noegle": None})):
+            jid = old.split(":", 1)[0]
+            if jid not in ids:
+                continue
+            key = f"{ids[jid]}:{n.get('dato')}|{n.get('notatType')}|{n.get('overskrift')}"
+            seen[jid, key] = seen.get((jid, key), 0) + 1
+            if seen[jid, key] > 1:
+                key += f"#{seen[jid, key]}"
+            note_ids[old] = key
+        if texts:
+            sections["journal_note_texts"] = {
+                note_ids.get(k, k): ({**v, "noegle": note_ids[k]} if k in note_ids else v)
+                for k, v in texts.items()}
+
+        for jid, v in (sections.get("journal_notes") or {}).items():
+            if jid in ids and isinstance(v.get("notaterEpikriserList"), list):
+                notes = [{**n, "noegle": f"{n.get('dato')}|{n.get('notatType')}|{n.get('overskrift')}"}
+                         for n in v["notaterEpikriserList"]]
+                v["notaterEpikriserList"] = sorted(notes, key=lambda n: n["noegle"], reverse=True)
+
+        for sec in ("journals", "journal_details", "journal_notes", "timeline_all"):
+            items = sections.get(sec)
+            if not items:
+                continue
+            # oldest first, so the latest version of a journal wins
+            ordered = sorted(items.items(), key=lambda kv: str(
+                kv[1].get("datoOpdateret") or kv[1].get("lastUpdated") or ""))
+            sections[sec] = {ids.get(k, k): v for k, v in ordered}
+
+
+def drop_unresolved_journals(prev_sections, cur_sections):
+    """A new journal id whose detail fetch failed can't be matched yet: leave it for next run."""
+    known = prev_sections.get("journals") or {}
+    bad = [k for k in cur_sections.get("journals") or {}
+           if "|" not in k and k not in known and k not in (cur_sections.get("journal_details") or {})]
+    for sec in ("journals", "journal_notes", "timeline_all", "journal_note_texts"):
+        items = cur_sections.get(sec) or {}
+        for k in [k for k in items if k.split(":", 1)[0] in bad]:
+            del items[k]
+    return len(bad)
+
+
 def render_diff(person_name, cur_ts, prev_ts, diff, summary_only=False, sections_spec=None):
     lines = []
     total = sum(len(d["added"]) + len(d["removed"]) + len(d["changed"]) for d in diff.values())

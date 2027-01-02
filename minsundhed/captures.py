@@ -63,7 +63,7 @@ def parse_chlz(path):
                         rb = json.loads(z.read(rbf))
                     except Exception:
                         rb = {}
-                    if rb.get("refreshToken"):
+                    if rb.get("refreshToken") and start >= (out["refresh"] or {}).get("captured_at", ""):
                         out["refresh"] = {
                             "refresh_token": rb["refreshToken"],
                             "login_api_key": hdrs.get("api-key") or LOGIN_SVC_API_KEY,

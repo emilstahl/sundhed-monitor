@@ -1,4 +1,5 @@
 """Session storage, refresh flow and the low-level HTTP client."""
+import re
 import json
 import os
 import random
@@ -12,7 +13,9 @@ from pathlib import Path
 from .captures import capture_files, parse_chlz
 from .config import (APP_UA, BASE_DIR, DEFAULT_API_KEY, H_LOGIN_SVC,
                      LOGIN_SVC_API_KEY)
-from .errors import ApiError, LoginRequired
+from .config import H_LOGIN
+from .errors import AccessDenied, ApiError, LoginRequired
+from .state import log
 
 _SESSION_LOCK = threading.Lock()
 _RATE_LOCK = threading.Lock()
@@ -60,8 +63,12 @@ def save_session(base_dir, sess):
     sess_file = Path(base_dir) / "monitor" / "session.json"
     try:
         write_text_atomic(sess_file, json.dumps(sess, ensure_ascii=False, indent=2))
-    except Exception:
-        pass
+    except Exception as e:
+        log("ERROR", "auth", f"could not save session.json: {e}")
+
+
+def _redact(path):
+    return re.sub(r"[0-9a-fA-F]{8}-[0-9a-fA-F-]{27}", "<id>", path)
 
 
 def build_session(base_dir, capture_file=None):
@@ -87,7 +94,7 @@ def build_session(base_dir, capture_file=None):
         info = parse_chlz(cf)
         cr = info.get("creds")
         if cr and cr.get("session_guid"):
-            if not best_creds or (cr.get("captured_at") or "") >= (best_creds.get("captured_at") or ""):
+            if not best_creds or (cr.get("captured_at") or "") > (best_creds.get("captured_at") or ""):
                 best_creds = cr
         rf = info.get("refresh")
         if rf and rf.get("refresh_token"):
@@ -183,6 +190,7 @@ def refresh_session(sess, base_dir=None):
             # 5xx / 429 from the refresh endpoint are transient (seen: sporadic HTTP 500)
             if e.code >= 500 or e.code == 429:
                 last_err = f"HTTP {e.code} {b}"
+                log("ERROR", "auth", f"session refresh attempt {attempt}/3: HTTP {e.code}")
                 if attempt < 3:
                     time.sleep(1.0 * attempt)
                     continue
@@ -190,6 +198,7 @@ def refresh_session(sess, base_dir=None):
             raise LoginRequired(f"refresh failed: HTTP {e.code} {b}")
         except Exception as e:
             last_err = str(e)
+            log("ERROR", "auth", f"session refresh attempt {attempt}/3: {last_err[:150]}")
             if attempt < 3:
                 time.sleep(1.0 * attempt)
                 continue
@@ -218,7 +227,15 @@ def _http_once(url, headers, method, timeout=45):
     return json.loads(raw.decode("utf-8-sig"))
 
 
-def api(sess, host, path, params=None, method="GET", base_dir=None, _retry=True):
+def _session_alive(sess):
+    try:
+        api(sess, H_LOGIN, "/api/v3/userinfo", relogin=False, _retry=False)
+        return True
+    except (ApiError, LoginRequired):
+        return False
+
+
+def api(sess, host, path, params=None, method="GET", base_dir=None, _retry=True, relogin=True):
     """Authenticated JSON request against a Min Sundhed host.
 
     Pacing: global min gap between requests (SUNDHED_MIN_INTERVAL, default 0.2 s)
@@ -257,17 +274,20 @@ def api(sess, host, path, params=None, method="GET", base_dir=None, _retry=True)
         except urllib.error.HTTPError as e:
             last_body = e.read()[:300].decode("utf-8", "replace")
             code = e.code
+            log("ERROR", "auth", f"HTTP {code} {host}{_redact(path)} attempt {attempt}/{attempts}")
+            if code in (401, 403) and method == "GET" and relogin and _session_alive(sess):
+                # refreshing here would switch back to the owner and fetch THEIR data
+                raise AccessDenied(f"no access (HTTP {code}) to {host}{_redact(path)}")
             if code in (401, 403):
                 # 403 can be "logged off for security reasons" - same handling
-                if not refreshed and sess.get("refresh_token"):
+                if relogin and not refreshed and sess.get("refresh_token"):
                     refreshed = True
+                    used = headers["Session-Guid"]
                     with _SESSION_LOCK:
-                        old = sess.get("session_guid")
-                        try:
+                        # another worker may already have refreshed while we waited
+                        if sess.get("session_guid") == used:
                             refresh_session(sess, base_dir)
-                        except LoginRequired:
-                            raise
-                    if sess.get("session_guid") != old:
+                    if sess.get("session_guid") != used:
                         time.sleep(0.3)
                         continue  # retry with refreshed session
                 raise LoginRequired(f"HTTP {code} from {host}{path}: {last_body}")
@@ -277,7 +297,7 @@ def api(sess, host, path, params=None, method="GET", base_dir=None, _retry=True)
                     delay = float(ra)
                 except Exception:
                     delay = 1.5 * attempt
-                time.sleep(min(delay, 15))
+                _cooldown(min(delay, 15))  # slows all workers, via _pace()
                 continue
             if code >= 500:
                 _cooldown(1.5)
@@ -286,10 +306,11 @@ def api(sess, host, path, params=None, method="GET", base_dir=None, _retry=True)
                     continue
                 raise ApiError(f"HTTP {code} from {host}{path}: {last_body}")
             raise ApiError(f"HTTP {code} from {host}{path}: {last_body}")
-        except LoginRequired:
+        except (LoginRequired, AccessDenied):
             raise
         except Exception as e:
             # network errors / timeouts / bad JSON
+            log("ERROR", "auth", f"{host}{_redact(path)} attempt {attempt}/{attempts}: {type(e).__name__}: {str(e)[:100]}")
             if attempt < attempts:
                 _backoff_sleep(attempt)
                 continue
