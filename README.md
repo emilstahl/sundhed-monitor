@@ -59,6 +59,12 @@ Everything lives in `monitor/` (never committed):
   - `UNCERTAIN`: something could not be checked this run and previous data was kept,
     or the set of endpoints a person has no access to changed.
 
+Sharing the login with the phone app: the account has one live session, and every
+refresh ends the previous one. When the monitor finds its session dead too soon for the
+15-minute idle timeout, the app has taken it, so the monitor does not refresh but pauses
+for 30 minutes (`monitor/pause.json`, `SUNDHED_YIELD_MINUTES`, `0` = never yield).
+Nothing is checked during a pause. `login` and `who` always refresh.
+
 Safeguards: a person's data is only saved after the service confirms that person is
 still the selected user; a session that dies more than 4 times in one run stops the
 run (usually the phone app is logged in at the same time); history entries are never

@@ -15,3 +15,8 @@ class RetryNeeded(Exception):
 
 class AccessDenied(ApiError):
     """401/403 while the session is still valid: no right to this data for this person."""
+
+
+class SessionTakenOver(Exception):
+    """Our session died although it cannot have idled out: another login on the same
+    account (the phone app) refreshed it. Refreshing back would sign that app out."""

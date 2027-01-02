@@ -35,6 +35,7 @@ class Server:
 
     def __init__(self):
         self.n = 0  # login counter
+        self.hits = 0
         self.guid = "g0"
         self.sel = "O"
         self.labs = {"O": ["o1"], "D": ["d1"]}
@@ -45,6 +46,7 @@ class Server:
         return {"id": f"{who}-{self.n}", "name": {"full": NAMES[who]}}
 
     def __call__(self, req, timeout=None):
+        self.hits += 1
         u = urllib.parse.urlsplit(req.full_url)
         path, q = u.path, dict(urllib.parse.parse_qsl(u.query))
 
@@ -126,6 +128,23 @@ class EndToEndTest(unittest.TestCase):
         self.assertEqual(self.server.n, 0)
         self.assertEqual(self.state()["denied"], ["referrals"])
 
+    def test_app_taking_the_session_pauses_the_monitor_without_a_refresh(self):
+        self.run_monitor()
+        self.server.guid = "phone"  # the app refreshed: our session is dead
+        self.assertEqual(self.run_monitor(), 0)
+        self.assertEqual(self.server.n, 0)  # we did not refresh it back
+        pause = self.base / "monitor" / "pause.json"
+        self.assertTrue(pause.exists())
+        hits = self.server.hits
+        self.assertEqual(self.run_monitor(), 0)
+        self.assertEqual(self.server.hits, hits)  # paused runs send nothing
+        pause.write_text(json.dumps({"until": 0, "streak": 1}))
+        self.assertEqual(self.run_monitor(), 0)
+        self.assertEqual(self.server.n, 1)  # after the pause we log in again
+        self.assertFalse(pause.exists())
+        self.assertEqual(self.server.ntfy, [])
+
+    @patch.dict(os.environ, {"SUNDHED_YIELD_MINUTES": "0"})
     def test_session_dying_mid_fetch_never_saves_the_owners_data(self):
         self.run_monitor()
         once = []
@@ -138,6 +157,7 @@ class EndToEndTest(unittest.TestCase):
         self.assertEqual(s["dentist"]["dentistSelection"], {"v": "D"})
         self.assertEqual(self.server.ntfy, [])
 
+    @patch.dict(os.environ, {"SUNDHED_YIELD_MINUTES": "0"})
     def test_session_that_keeps_dying_skips_the_person_and_alerts_once(self):
         self.run_monitor()
         before = self.state()

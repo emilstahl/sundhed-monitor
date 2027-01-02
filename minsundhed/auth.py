@@ -13,7 +13,8 @@ from pathlib import Path
 from .captures import capture_files, parse_chlz
 from .config import (APP_UA, BASE_DIR, DEFAULT_API_KEY, H_LOGIN, H_LOGIN_SVC,
                      LOGIN_SVC_API_KEY)
-from .errors import AccessDenied, ApiError, LoginRequired, RetryNeeded
+from .errors import (AccessDenied, ApiError, LoginRequired, RetryNeeded,
+                     SessionTakenOver)
 from .state import log, write_text_atomic
 
 # A session that keeps dying right after a refresh usually means another login on the
@@ -59,6 +60,31 @@ def _backoff_sleep(attempt, base=0.8, cap=8.0):
     delay = min(cap, base * (2 ** max(0, attempt - 1)))
     delay *= 0.7 + random.random() * 0.6
     time.sleep(delay)
+
+
+def yield_minutes():
+    """How long the monitor stays away after the phone app took the session (0 = never yield)."""
+    try:
+        return max(0.0, float(os.environ.get("SUNDHED_YIELD_MINUTES", "30")))
+    except Exception:
+        return 30.0
+
+
+def _taken_over(sess):
+    """True if the session died too soon to be the idle timeout.
+
+    The account has ONE live session per refresh token: every refresh kills the previous
+    session. So if ours is dead shortly after it last worked, the phone app refreshed, and
+    refreshing back would sign the app out while it is being used.
+    """
+    if sess.get("_taken_over"):
+        return True
+    idle = (sess.get("app_session_timeout_minutes") or 15) * 60
+    if yield_minutes() > 0 and time.time() - sess.get("last_ok", 0) < idle - 120:
+        sess["_taken_over"] = True
+        sess["last_ok"] = 0  # the first run after the pause may refresh
+        return True
+    return False
 
 
 def save_session(base_dir, sess):
@@ -219,6 +245,7 @@ def refresh_session(sess, base_dir=None):
     sess["session_guid"] = sg
     sess["app_session_timeout_minutes"] = j.get("appSessionTimeoutMinutes")
     sess["_refreshed_seq"] = sess.get("_refreshed_seq", 0) + 1
+    sess["last_ok"] = time.time()
     save_session(Path(base_dir or sess.get("_base_dir") or BASE_DIR), sess)
     return sess
 
@@ -278,15 +305,20 @@ def api(sess, host, path, params=None, method="GET", base_dir=None, _retry=True,
             "Connection": "keep-alive",
         }
         try:
-            return _http_once(url, headers, method)
+            result = _http_once(url, headers, method)
+            if not sess.get("_taken_over"):
+                sess["last_ok"] = time.time()
+            return result
         except urllib.error.HTTPError as e:
             last_body = e.read()[:300].decode("utf-8", "replace")
             code = e.code
             used = headers["Session-Guid"]
-            if (code in (401, 403) and method == "GET" and relogin
-                    and sess.get("session_guid") == used and _session_alive(sess)):
-                # refreshing here would switch back to the owner and fetch THEIR data
-                raise AccessDenied(f"no access (HTTP {code}) to {host}{_redact(path)}")
+            if code in (401, 403) and relogin and sess.get("session_guid") == used and _session_alive(sess):
+                if method == "GET":
+                    # refreshing here would switch back to the owner and fetch THEIR data
+                    raise AccessDenied(f"no access (HTTP {code}) to {host}{_redact(path)}")
+                # e.g. a switch to an id from an earlier login: re-read the ids, don't refresh
+                raise LoginRequired(f"HTTP {code} from {host}{_redact(path)} with a live session: {last_body}")
             log("ERROR", "auth", f"HTTP {code} {host}{_redact(path)} attempt {attempt}/{attempts}")
             if code in (401, 403):
                 # 403 can be "logged off for security reasons" - same handling
@@ -295,6 +327,8 @@ def api(sess, host, path, params=None, method="GET", base_dir=None, _retry=True,
                     with _SESSION_LOCK:
                         # another worker may already have refreshed while we waited
                         if sess.get("session_guid") == used:
+                            if _taken_over(sess):
+                                raise SessionTakenOver(f"session died on {host}{_redact(path)}")
                             refresh_session(sess, base_dir)
                     if sess.get("session_guid") != used:
                         if sess.get("_in_person"):
@@ -318,7 +352,7 @@ def api(sess, host, path, params=None, method="GET", base_dir=None, _retry=True,
                     continue
                 raise ApiError(f"HTTP {code} from {host}{_redact(path)}: {last_body}")
             raise ApiError(f"HTTP {code} from {host}{_redact(path)}: {last_body}")
-        except (LoginRequired, AccessDenied):
+        except (LoginRequired, AccessDenied, RetryNeeded, SessionTakenOver):
             raise
         except Exception as e:
             # network errors / timeouts / bad JSON

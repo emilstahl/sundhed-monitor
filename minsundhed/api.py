@@ -6,7 +6,8 @@ from concurrent.futures import ThreadPoolExecutor
 from .auth import api
 from .config import (APP_VERSION, H_APPT, H_BEHANDLERE, H_CONSENT, H_CORE,
                      H_DENTIST, H_HENV, H_LOGIN, H_MED, H_ORGAN, H_TL, H_VACC)
-from .errors import AccessDenied, ApiError, LoginRequired, RetryNeeded
+from .errors import (AccessDenied, ApiError, LoginRequired, RetryNeeded,
+                     SessionTakenOver)
 from .state import log
 
 
@@ -257,6 +258,8 @@ def _run_jobs(jobs, cache, workers, full, sess, seq0, errors):
 
     def run_job(job):
         key, sig, fn = job
+        if sess.get("_taken_over"):  # don't send the rest of the queue into a dead session
+            raise SessionTakenOver("session taken over during fetch")
         if sess.get("_refreshed_seq", 0) != seq0:  # don't run the rest of the queue as the owner
             raise RetryNeeded("session refreshed during fetch")
         old = cache.get(key)

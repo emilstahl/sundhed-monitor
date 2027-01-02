@@ -11,16 +11,16 @@ from .alerts import (flush_alerts, queue_alerts, resolve_alert_choices, send_ntf
                      send_test_alert, send_webhook)
 from .autreg import extract_caregivers, health_persons_section, resolve_name
 from .api import (fetch_config, fetch_person, live_people, switch_user)
-from .auth import build_session, refresh_session
+from .auth import build_session, refresh_session, save_session, yield_minutes
 from .config import BASE_DIR, CONFIG_SECTIONS, SECTIONS
 from .diff import (compute_diff, drop_unresolved_journals, entity_label,
                    keep_history, rekey_journals, render_diff)
-from .errors import ApiError, LoginRequired, RetryNeeded
+from .errors import ApiError, LoginRequired, RetryNeeded, SessionTakenOver
 from .people import resolve_people, slugify
 from .state import (ensure_monitor_dirs, load_cache, load_config_state,
                     load_state, monitor_dir, persist_people, save_cache,
                     save_config_state, save_report, save_snapshot, save_state,
-                    log, write_text_atomic)
+                    log, write_text_atomic, _read_json)
 
 
 # --------------------------------------------------------------------------
@@ -44,6 +44,7 @@ def cmd_login(args):
     except LoginRequired as e:
         print(f"LOGIN FAILED: {e}")
         return 2
+    sess["last_ok"] = 0  # asked for by hand: refresh even if the phone app holds the session
     try:
         logged_in, people, delegates = live_people(sess)
     except LoginRequired as e:
@@ -78,6 +79,7 @@ def cmd_who(args):
         print(f"LOGIN REQUIRED: {e}")
         print_login_help(base)
         return 2
+    sess["last_ok"] = 0  # asked for by hand: refresh even if the phone app holds the session
     try:
         logged_in, people, _delegates = live_people(sess)
     except LoginRequired as e:
@@ -252,6 +254,13 @@ def _monitor_once(args, base, mon):
     mon = Path(mon)
     ensure_monitor_dirs(base)
     sess, _people, _logged = build_session(base, args.capture_file)
+    try:
+        return _monitor_run(args, base, mon, sess)
+    finally:
+        save_session(base, sess)  # keeps last_ok: it tells a takeover from an idle timeout
+
+
+def _monitor_run(args, base, mon, sess):
     # live userinfo + fuldmagt: valid session (auto-refreshed if expired) and fresh ids
     logged_in, people, _delegates = live_people(sess)
     persist_people(base, logged_in, people)
@@ -470,22 +479,46 @@ def cmd_monitor(args):
         return _monitor_loop(args, base, mon)
 
 
+PAUSES_BEFORE_ALERT = 4  # takeovers in a row before it counts as a failing monitor
+
+
+def _one_run(args, base, mon):
+    pause_file = Path(mon) / "pause.json"
+    pause = _read_json(pause_file, {}) or {}
+    if pause.get("until", 0) > time.time():
+        return 0  # the phone app has the session: stay away, say nothing
+    error = None
+    try:
+        rc = _monitor_once(args, base, mon)
+        pause_file.unlink(missing_ok=True)
+        if rc:
+            error = "one or more people could not be checked"
+    except SessionTakenOver as e:
+        rc = 0
+        streak = pause.get("streak", 0) + 1
+        minutes = yield_minutes()
+        write_text_atomic(pause_file, json.dumps({"until": time.time() + minutes * 60, "streak": streak}))
+        log("UNCERTAIN", "run", f"{e}: probably the phone app. Pausing {minutes:g} min so the app "
+            f"is not signed out (takeover {streak} in a row)")
+        if streak < PAUSES_BEFORE_ALERT:
+            flush_alerts(mon, args, base=base)
+            return rc  # neither a success nor a failure for the outage counter
+        error = f"session taken over {streak} times in a row, nothing has been checked since"
+    except LoginRequired as e:
+        error, rc = f"login required: {e}", 2
+        log("ERROR", "run", error)
+        print_login_help(base)
+    except (Exception, SystemExit) as e:
+        error, rc = f"{type(e).__name__}: {e}", 1
+        log("ERROR", "run", error)
+    flush_alerts(mon, args, base=base)  # also after an aborted run
+    track_outage(args, base, mon, error)
+    return rc
+
+
 def _monitor_loop(args, base, mon):
     while True:
-        error = None
-        try:
-            rc = _monitor_once(args, base, mon)
-            if rc:
-                error = "one or more people could not be checked"
-        except LoginRequired as e:
-            error, rc = f"login required: {e}", 2
-            log("ERROR", "run", error)
-            print_login_help(base)
-        except (Exception, SystemExit) as e:
-            error, rc = f"{type(e).__name__}: {e}", 1
-            log("ERROR", "run", error)
-        flush_alerts(mon, args, base=base)  # also after an aborted run
-        track_outage(args, base, mon, error)
+        rc = _one_run(args, base, mon)
         if not args.interval or args.interval <= 0:
             return rc
         print(f"Sleeping {args.interval}s until next check (Ctrl-C to stop)...")
