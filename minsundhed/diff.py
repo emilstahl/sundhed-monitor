@@ -151,7 +151,7 @@ def rekey_journals(prev_sections, cur_sections):
                 for k, v in texts.items()}
 
         for jid, v in (sections.get("journal_notes") or {}).items():
-            if jid in ids and isinstance(v.get("notaterEpikriserList"), list):
+            if jid in ids and isinstance(v, dict) and isinstance(v.get("notaterEpikriserList"), list):
                 notes = [{**n, "noegle": f"{n.get('dato')}|{n.get('notatType')}|{n.get('overskrift')}"}
                          for n in v["notaterEpikriserList"]]
                 v["notaterEpikriserList"] = sorted(notes, key=lambda n: n["noegle"], reverse=True)

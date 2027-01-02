@@ -105,6 +105,12 @@ def build_alert_lines(items):
     return by_person, lines, text
 
 
+# list entry, timeline entry and detail document of one record share its id
+SAME_RECORD_SECTIONS = {"labs", "biochemistry", "microbiology", "pathology", "radiology",
+                        "radiology_details", "journals", "journal_details", "journal_notes",
+                        "timeline_all"}
+
+
 def _outbox(mon):
     return Path(mon) / "outbox.json"
 
@@ -145,7 +151,8 @@ def flush_alerts(mon, args, base=None):
     # one lab result shows up in labs, timeline and detail sections: alert it once
     unique = {}
     for it in items:
-        unique.setdefault((it["slug"], it["key"]), it)
+        key = it["key"] if it["section"] in SAME_RECORD_SECTIONS else (it["section"], it["key"])
+        unique.setdefault((it["slug"], key), it)
     items = list(unique.values())
     by_person, lines, text = build_alert_lines(items)
 

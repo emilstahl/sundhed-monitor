@@ -39,10 +39,30 @@ Full guide (captures, MitID re-login, cron, ntfy/webhook, troubleshooting): [SET
 - Fetches app config: feature flags, force-update, promotions, news.
 - Auto-refresh of the 15-minute session via the captured refresh token; on
   session reset mid-run re-reads live IDs, re-switches and retries.
-- Diff per section: NEW / REMOVED / CHANGED with field-level diffs; reports kept
-  forever in `monitor/reports/`, snapshots in `monitor/snapshots/`.
+- Diff per section: NEW / REMOVED / CHANGED with field-level diffs; a report
+  in `monitor/reports/` and a snapshot in `monitor/snapshots/` per run with changes.
 - Alerts on NEW + CHANGED items: ntfy.sh, optional macOS notification, Slack-style webhook,
   and `monitor/alerts.jsonl`.
+
+## Runtime files and log lines
+
+Everything lives in `monitor/` (never committed):
+
+- `state/<person>.json` is the last known data per person, `snapshots/` a copy per
+  run that had changes, `reports/` one report per run that had changes.
+- `outbox.json` holds alerts that are not delivered yet; they are sent again on the
+  next run. `alerts.jsonl` is the permanent record of every alert.
+- `failures.json` counts failed runs in a row: one alert after 3, one on recovery.
+- `cron.log` gets timestamped lines even with `--quiet`:
+  - `DROP`: a list came back shorter than known (retried, known entries are kept).
+  - `ERROR`: a request, refresh or delivery failed (with the retry count).
+  - `UNCERTAIN`: something could not be checked this run and previous data was kept,
+    or the set of endpoints a person has no access to changed.
+
+Safeguards: a person's data is only saved after the service confirms that person is
+still the selected user; a session that dies more than 4 times in one run stops the
+run (usually the phone app is logged in at the same time); history entries are never
+dropped because one response was short.
 
 ## Security notes
 

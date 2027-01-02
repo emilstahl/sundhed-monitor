@@ -9,14 +9,15 @@ Extracts names from structured fields in Min Sundhed data:
 and resolves each name against AutReg with fuzzy order/hyphen matching.
 """
 import json
-import os
 import re
 import time
 import unicodedata
 import urllib.parse
 import urllib.request
+import zlib
 from pathlib import Path
-from .state import log
+
+from .state import log, write_text_atomic
 
 AUTREG_URL = "https://autregweb.stps.dk/api/search/GetSearchResults"
 AUTREG_CACHE_TTL_DAYS = 30
@@ -45,7 +46,7 @@ def autreg_search(name, page_size=100):
                                  headers={"Content-Type": "application/json",
                                           "Accept": "application/json",
                                           "User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=25) as r:
+    with urllib.request.urlopen(req, timeout=10) as r:
         return json.loads(r.read().decode("utf-8-sig"))
 
 
@@ -68,7 +69,9 @@ def resolve_name(name, cache, refresh_after_days=AUTREG_CACHE_TTL_DAYS):
     key = _norm(name)
     now = time.time()
     entry = cache.get(key)
-    if entry and (now - entry.get("fetched_at", 0)) < refresh_after_days * 86400:
+    # up to 14 extra days per name, so the whole cache doesn't expire in the same run
+    ttl = refresh_after_days * 86400 + zlib.crc32(key.encode()) % (14 * 86400)
+    if entry and (now - entry.get("fetched_at", 0)) < ttl:
         return entry
     result = {"name": name, "fetched_at": now, "found": False, "matches": [],
               "total": 0, "error": None}
@@ -94,7 +97,8 @@ def resolve_name(name, cache, refresh_after_days=AUTREG_CACHE_TTL_DAYS):
     except Exception as e:
         result["error"] = str(e)[:150]
         log("ERROR", "autreg", f"lookup failed: {result['error']}")
-        return entry or result  # stale answer beats a fake "not found"; errors are not cached
+        # a stale answer beats a fake "not found"; neither is cached
+        return {**entry, "stale": True} if entry else result
     cache[key] = result
     return result
 
@@ -140,12 +144,15 @@ def health_persons_section(sections, mon_dir, refresh_after_days=AUTREG_CACHE_TT
             cache = {}
     caregivers = extract_caregivers(sections)
     out = {}
+    fails = 0
     for name, info in sorted(caregivers.items()):
-        res = resolve_name(name, cache, refresh_after_days)
+        if fails >= 3:  # AutReg is down: don't wait out a timeout for every name
+            res = cache.get(_norm(name)) or {"error": "skipped"}
+        else:
+            res = resolve_name(name, cache, refresh_after_days)
+            fails = fails + 1 if (res.get("error") or res.get("stale")) else 0
         if res.get("error"):
-            res = resolve_name(name, cache, refresh_after_days)  # one retry
-        if res.get("error"):
-            continue
+            continue  # picked up on a later run
         out[name] = {
             "name": name,
             "titles": sorted(info["titles"]),
@@ -159,10 +166,8 @@ def health_persons_section(sections, mon_dir, refresh_after_days=AUTREG_CACHE_TT
             "autreg_total": res.get("total"),
         }
     try:
-        cache_file.parent.mkdir(parents=True, exist_ok=True)
-        cache_file.write_text(json.dumps(cache, ensure_ascii=False))
-        os.chmod(cache_file, 0o600)
-    except Exception:
-        pass
+        write_text_atomic(cache_file, json.dumps(cache, ensure_ascii=False))
+    except Exception as e:
+        log("ERROR", "autreg", f"could not save cache: {e}")
     return out
 

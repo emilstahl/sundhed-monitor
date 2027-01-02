@@ -1,7 +1,7 @@
 """Command line entrypoint and the monitor loop."""
 import argparse
+import fcntl
 import json
-import os
 import sys
 import time
 from datetime import datetime
@@ -12,9 +12,9 @@ from .alerts import (flush_alerts, queue_alerts, resolve_alert_choices, send_ntf
 from .autreg import extract_caregivers, health_persons_section, resolve_name
 from .api import (fetch_config, fetch_person, live_people, switch_user)
 from .auth import build_session, refresh_session
-from .config import BASE_DIR, CONFIG_SECTIONS, DEFAULT_NTFY_TOPIC, SECTIONS
-from .diff import (compute_diff, entity_label, keep_history,
-                   rekey_journals, drop_unresolved_journals, render_diff, HISTORY_SECTIONS)
+from .config import BASE_DIR, CONFIG_SECTIONS, SECTIONS
+from .diff import (compute_diff, drop_unresolved_journals, entity_label,
+                   keep_history, rekey_journals, render_diff)
 from .errors import ApiError, LoginRequired, RetryNeeded
 from .people import resolve_people, slugify
 from .state import (ensure_monitor_dirs, load_cache, load_config_state,
@@ -183,14 +183,13 @@ def cmd_autreg(args):
             ms = "; ".join(f"{m['name']} | {m['profession']} | {m['status']} [{m['match']}]"
                            for m in r.get("matches") or [])
             print(f"  {name} [{','.join(info['titles']) or '-'}] -> "
-                  f"{'FOUND' if r.get('found') else 'NOT FOUND'} {ms}")
+                  f"{'LOOKUP FAILED' if r.get('error') else 'FOUND' if r.get('found') else 'NOT FOUND'}"
+                  f"{' (stale)' if r.get('stale') else ''} {ms}")
             _time.sleep(0.05)
     try:
-        cache_file.parent.mkdir(parents=True, exist_ok=True)
-        cache_file.write_text(json.dumps(cache, ensure_ascii=False))
-        os.chmod(cache_file, 0o600)
-    except Exception:
-        pass
+        write_text_atomic(cache_file, json.dumps(cache, ensure_ascii=False))
+    except Exception as e:
+        log("ERROR", "autreg", f"could not save cache: {e}")
     return 0
 
 
@@ -220,7 +219,6 @@ def _refresh_people(sess, base, slug, name, owner_id):
 
 def _fetch_one(args, sess, base, slug, uid, name, cache, people, owner_id, counts):
     """Switch to the person and fetch all sections, retrying on session refresh/reset."""
-    logged_in = None
     actual_name = name
     last_err = None
     for attempt in range(3):
@@ -236,7 +234,9 @@ def _fetch_one(args, sess, base, slug, uid, name, cache, people, owner_id, count
             last_err = f"session reset {attempt + 1}x: {e}"
             try:
                 log("ERROR", slug, f"{last_err}; retrying")
-                uid, name, logged_in, people, owner_id = _refresh_people(sess, base, slug, name, owner_id)
+                uid, name, _logged_in, fresh, owner_id = _refresh_people(sess, base, slug, name, owner_id)
+                people.clear()  # in place: the caller's next person needs the new ids too
+                people.update(fresh)
             except ApiError as e2:  # e.g. person vanished: skip them, not the whole run
                 last_err = e2
                 break
@@ -269,13 +269,15 @@ def _monitor_once(args, base, mon):
     report_lines = [f"# Min Sundhed monitor - {now.isoformat(timespec='seconds')}",
                     f"Logged in: {logged_in.get('name') if logged_in else '?'}", ""]
     all_changes = 0
-    changed_people = []
+    baseline = False
     new_items = []
     changed_items = []
     skipped = []
 
     for uid, name in targets:
         slug = slugify(name)
+        # ids change with every login: a refresh for an earlier person made this one stale
+        uid = next((k for k, v in people.items() if slugify(v) == slug), uid)
         cache = load_cache(mon, slug)
         prev = load_state(mon, slug)
 
@@ -290,12 +292,24 @@ def _monitor_once(args, base, mon):
 
         save_cache(mon, slug, cache)
         counts_now = sections.pop("_counts", {})
+        denied = sections.pop("_denied", [])
         old = (prev or {}).get("sections") or {}
+        if prev is not None and denied != prev.get("denied", []):
+            log("UNCERTAIN", slug, f"no access to: {', '.join(denied) or 'nothing, all accessible again'}")
         rekey_journals(old, sections)
         for sec, val in list(sections.items()):
             if isinstance(val, dict) and "_error" in val:
                 log("UNCERTAIN", slug, f"{sec} unavailable, keeping previous data")
                 sections[sec] = old.get(sec) or {}
+        # a list that suddenly comes back empty is more often a bad response than a real change
+        empty_runs = {}
+        for sec in FLAPPING_SECTIONS:
+            if old.get(sec) and not sections.get(sec) and sec not in denied:
+                n = (prev.get("empty_runs") or {}).get(sec, 0) + 1
+                if n < EMPTY_RUNS_TO_ACCEPT:
+                    log("UNCERTAIN", slug, f"{sec} came back empty ({n}/{EMPTY_RUNS_TO_ACCEPT}), keeping previous data")
+                    sections[sec] = old[sec]
+                    empty_runs[sec] = n
         if prev is not None:
             n = drop_unresolved_journals(old, sections)
             if n:
@@ -313,6 +327,8 @@ def _monitor_once(args, base, mon):
             "captured_at": now.isoformat(timespec="seconds"),
             "sections": sections,
             "counts": counts_now,
+            "denied": denied,
+            "empty_runs": empty_runs,
         }
         diff = compute_diff(old, sections) if prev is not None else {}
         if prev is None or diff:  # unchanged runs would only fill the disk
@@ -321,6 +337,7 @@ def _monitor_once(args, base, mon):
 
         counts = {sec: len(sections.get(sec) or {}) for sec, _ in SECTIONS}
         if prev is None:
+            baseline = True
             line = (f"[{slug}] baseline saved: " +
                     ", ".join(f"{sec}={n}" for sec, n in counts.items() if n))
             say(line)
@@ -341,8 +358,6 @@ def _monitor_once(args, base, mon):
                 say(ln)
             report_lines.extend(lines)
             all_changes += n
-            if n:
-                changed_people.append((slug, n))
         queue_alerts(mon, new_items[first_new:], changed_items[first_changed:], args)
         save_state(mon, slug, cur)
         report_lines.append("")
@@ -354,6 +369,7 @@ def _monitor_once(args, base, mon):
         cur_cfg = {"captured_at": now.isoformat(timespec="seconds"), "sections": cfg}
         first_new, first_changed = len(new_items), len(changed_items)
         if prev_cfg is None:
+            baseline = True
             line = ("[config] baseline saved: featureflags=" +
                     ", ".join(f"{k}={v}" for k, v in (cfg.get("featureflags") or {}).items()) +
                     f" forceupdate={cfg.get('forceupdate')} promotions={len(cfg.get('promotions') or {})}"
@@ -376,14 +392,12 @@ def _monitor_once(args, base, mon):
                 say(ln)
             report_lines.extend(clines)
             all_changes += cn
-            if cn:
-                changed_people.append(("config", cn))
         queue_alerts(mon, new_items[first_new:], changed_items[first_changed:], args)
         save_config_state(mon, cur_cfg)
     except LoginRequired:
         raise
     except ApiError as e:
-        print(f"[config] API error: {e}")
+        log("ERROR", "config", str(e))
 
     # switch back to the owner so the session is left as it was
     if owner_id:
@@ -401,14 +415,18 @@ def _monitor_once(args, base, mon):
                 except LoginRequired:
                     break
             except Exception as e:
-                print(f"warning: could not switch back to {owner_id}: {e}")
+                log("ERROR", "run", f"could not switch back to the owner: {e}")
                 break
 
-    report_file = save_report(mon, ts, report_lines)
-    say(f"\nReport: {report_file}")
+    if all_changes or baseline:  # a report per unchanged run is only clutter
+        report_file = save_report(mon, ts, report_lines)
+        say(f"\nReport: {report_file}")
     return 1 if skipped else 0
 
 
+# non-history lists where "suddenly empty" gets a few runs of doubt before it is believed
+FLAPPING_SECTIONS = ("appointments", "medicine", "referrals", "prescription_dispensings", "cave")
+EMPTY_RUNS_TO_ACCEPT = 3
 OUTAGE_AFTER = 3  # failed runs in a row, ~30 min with the 10 min cron
 
 
@@ -441,6 +459,18 @@ def cmd_monitor(args):
     base = Path(args.base_dir) if args.base_dir else BASE_DIR
     mon = monitor_dir(base)
     ensure_monitor_dirs(base)
+    # own lock file: cron's flock(1) already holds monitor/.lock for this very process
+    lock = open(mon / ".run.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("another monitor run is in progress; not starting a second one")
+        return 0
+    with lock:
+        return _monitor_loop(args, base, mon)
+
+
+def _monitor_loop(args, base, mon):
     while True:
         error = None
         try:

@@ -1,8 +1,8 @@
 """Session storage, refresh flow and the low-level HTTP client."""
-import re
 import json
 import os
 import random
+import re
 import threading
 import time
 import urllib.error
@@ -11,11 +11,14 @@ import urllib.request
 from pathlib import Path
 
 from .captures import capture_files, parse_chlz
-from .config import (APP_UA, BASE_DIR, DEFAULT_API_KEY, H_LOGIN_SVC,
+from .config import (APP_UA, BASE_DIR, DEFAULT_API_KEY, H_LOGIN, H_LOGIN_SVC,
                      LOGIN_SVC_API_KEY)
-from .config import H_LOGIN
-from .errors import AccessDenied, ApiError, LoginRequired
-from .state import log
+from .errors import AccessDenied, ApiError, LoginRequired, RetryNeeded
+from .state import log, write_text_atomic
+
+# A session that keeps dying right after a refresh usually means another login on the
+# same account (the phone app): stop instead of logging each other out all run long.
+MAX_REFRESHES_PER_RUN = 4
 
 _SESSION_LOCK = threading.Lock()
 _RATE_LOCK = threading.Lock()
@@ -59,10 +62,11 @@ def _backoff_sleep(attempt, base=0.8, cap=8.0):
 
 
 def save_session(base_dir, sess):
-    from .state import write_text_atomic
     sess_file = Path(base_dir) / "monitor" / "session.json"
     try:
-        write_text_atomic(sess_file, json.dumps(sess, ensure_ascii=False, indent=2))
+        # keys starting with "_" are per-run bookkeeping, never persisted
+        write_text_atomic(sess_file, json.dumps({k: v for k, v in sess.items() if not k.startswith("_")},
+                                                ensure_ascii=False, indent=2))
     except Exception as e:
         log("ERROR", "auth", f"could not save session.json: {e}")
 
@@ -114,7 +118,8 @@ def build_session(base_dir, capture_file=None):
             merged["refresh_token"] = best_refresh["refresh_token"]
             merged["login_api_key"] = best_refresh.get("login_api_key") or LOGIN_SVC_API_KEY
             merged["refresh_captured_at"] = best_refresh.get("captured_at")
-    sess = merged
+    sess = {k: v for k, v in merged.items() if not k.startswith("_")}
+    sess["_base_dir"] = str(base_dir)  # where refresh_session() saves (honours --base-dir)
 
     # env / explicit overrides
     if os.environ.get("SUNDHED_SESSION_GUID"):
@@ -151,9 +156,8 @@ def build_session(base_dir, capture_file=None):
     if not sess.get("cookie"):
         raise LoginRequired("No ss-pid cookie found in any capture or session.json")
 
-    (base_dir / "monitor").mkdir(parents=True, exist_ok=True)
-    (base_dir / "monitor" / "people.json").write_text(
-        json.dumps({"logged_in": logged_in, "people": people}, ensure_ascii=False, indent=2))
+    write_text_atomic(base_dir / "monitor" / "people.json",
+                      json.dumps({"logged_in": logged_in, "people": people}, ensure_ascii=False, indent=2))
     save_session(base_dir, sess)
     return sess, people, logged_in
 
@@ -163,6 +167,10 @@ def refresh_session(sess, base_dir=None):
     rt = sess.get("refresh_token")
     if not rt:
         raise LoginRequired("Session expired and no refresh token saved (need a new capture)")
+    if sess.get("_refreshes", 0) >= MAX_REFRESHES_PER_RUN:
+        raise ApiError(f"session died again after {MAX_REFRESHES_PER_RUN} refreshes this run "
+                       "(another login on the same account?); giving up until the next run")
+    sess["_refreshes"] = sess.get("_refreshes", 0) + 1
     url = f"https://{H_LOGIN_SVC}/api/v4/session"
     body = json.dumps({"refreshToken": rt}).encode()
     headers = {
@@ -211,7 +219,7 @@ def refresh_session(sess, base_dir=None):
     sess["session_guid"] = sg
     sess["app_session_timeout_minutes"] = j.get("appSessionTimeoutMinutes")
     sess["_refreshed_seq"] = sess.get("_refreshed_seq", 0) + 1
-    save_session(Path(base_dir) if base_dir else BASE_DIR, sess)
+    save_session(Path(base_dir or sess.get("_base_dir") or BASE_DIR), sess)
     return sess
 
 
@@ -274,23 +282,27 @@ def api(sess, host, path, params=None, method="GET", base_dir=None, _retry=True,
         except urllib.error.HTTPError as e:
             last_body = e.read()[:300].decode("utf-8", "replace")
             code = e.code
-            log("ERROR", "auth", f"HTTP {code} {host}{_redact(path)} attempt {attempt}/{attempts}")
-            if code in (401, 403) and method == "GET" and relogin and _session_alive(sess):
+            used = headers["Session-Guid"]
+            if (code in (401, 403) and method == "GET" and relogin
+                    and sess.get("session_guid") == used and _session_alive(sess)):
                 # refreshing here would switch back to the owner and fetch THEIR data
                 raise AccessDenied(f"no access (HTTP {code}) to {host}{_redact(path)}")
+            log("ERROR", "auth", f"HTTP {code} {host}{_redact(path)} attempt {attempt}/{attempts}")
             if code in (401, 403):
                 # 403 can be "logged off for security reasons" - same handling
                 if relogin and not refreshed and sess.get("refresh_token"):
                     refreshed = True
-                    used = headers["Session-Guid"]
                     with _SESSION_LOCK:
                         # another worker may already have refreshed while we waited
                         if sess.get("session_guid") == used:
                             refresh_session(sess, base_dir)
                     if sess.get("session_guid") != used:
+                        if sess.get("_in_person"):
+                            # the new session has the owner selected: stop this person's fetch now
+                            raise RetryNeeded("session refreshed during fetch")
                         time.sleep(0.3)
                         continue  # retry with refreshed session
-                raise LoginRequired(f"HTTP {code} from {host}{path}: {last_body}")
+                raise LoginRequired(f"HTTP {code} from {host}{_redact(path)}: {last_body}")
             if code == 429:
                 ra = e.headers.get("Retry-After") if e.headers else None
                 try:
@@ -304,8 +316,8 @@ def api(sess, host, path, params=None, method="GET", base_dir=None, _retry=True,
                 if attempt < attempts:
                     _backoff_sleep(attempt)
                     continue
-                raise ApiError(f"HTTP {code} from {host}{path}: {last_body}")
-            raise ApiError(f"HTTP {code} from {host}{path}: {last_body}")
+                raise ApiError(f"HTTP {code} from {host}{_redact(path)}: {last_body}")
+            raise ApiError(f"HTTP {code} from {host}{_redact(path)}: {last_body}")
         except (LoginRequired, AccessDenied):
             raise
         except Exception as e:
@@ -314,5 +326,5 @@ def api(sess, host, path, params=None, method="GET", base_dir=None, _retry=True,
             if attempt < attempts:
                 _backoff_sleep(attempt)
                 continue
-            raise ApiError(f"{url}: {e}")
-    raise ApiError(f"HTTP error after {attempts} attempt(s) from {host}{path}: {last_body[:120]}")
+            raise ApiError(f"{host}{_redact(path)}: {e}")
+    raise ApiError(f"HTTP error after {attempts} attempt(s) from {host}{_redact(path)}: {last_body[:120]}")

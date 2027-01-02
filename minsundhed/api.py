@@ -66,7 +66,7 @@ def _safe(errors, label, fn):
     except (LoginRequired, RetryNeeded):
         raise
     except AccessDenied as e:
-        errors.append((label, str(e)[:120]))
+        errors.append(("denied:" + label, str(e)[:120]))
         return {}  # not "keep previous": earlier data here may be the owner's
     except ApiError as e:
         errors.append((label, str(e)[:120]))
@@ -89,7 +89,7 @@ def fetch_extra(sess, errors):
     out["referrals"] = _safe(errors, "referrals",
                              lambda: _flatten_items((api(sess, H_HENV, "/api/v1/referrals") or {}).get("referrals")))
     out["prescription_dispensings"] = _safe(
-        errors, "prescriptionDispensings",
+        errors, "prescription_dispensings",
         lambda: _flatten_items((api(sess, H_MED, "/api/v1/prescriptionDispensings") or {}).get("prescriptionDispensings")))
 
     def cave():
@@ -111,9 +111,10 @@ def fetch_config(sess):
                              {"deviceType": "2", "currentVersion": APP_VERSION}) or {}
     promo = api(sess, H_CORE, "/api/v1/promotions") or []
     out["promotions"] = {str(it.get("id") or i): it for i, it in enumerate(promo) if isinstance(it, dict)}
-    news = api(sess, H_CORE, "/api/v1/news") or {}
+    news = api(sess, H_CORE, "/api/v1/news")
     out["news"] = {str(it.get("newsId") or i): it
-                   for i, it in enumerate(news.get("result") or []) if isinstance(it, dict)}
+                   for i, it in enumerate((news.get("result") if isinstance(news, dict) else None) or [])
+                   if isinstance(it, dict)}
     return out
 
 
@@ -256,6 +257,8 @@ def _run_jobs(jobs, cache, workers, full, sess, seq0, errors):
 
     def run_job(job):
         key, sig, fn = job
+        if sess.get("_refreshed_seq", 0) != seq0:  # don't run the rest of the queue as the owner
+            raise RetryNeeded("session refreshed during fetch")
         old = cache.get(key)
         if not full and sig is not None and old is not None and old.get("sig") == sig:
             return key, old.get("data"), False, None
@@ -285,6 +288,14 @@ def _run_jobs(jobs, cache, workers, full, sess, seq0, errors):
 
 def fetch_person(sess, user_id, display_name, cache, workers, full=False, counts=None):
     """Fetch everything for one person (session must be switched to user_id first)."""
+    sess["_in_person"] = True  # api() then stops at the first session refresh
+    try:
+        return _fetch_person(sess, user_id, display_name, cache, workers, full, counts)
+    finally:
+        sess.pop("_in_person", None)
+
+
+def _fetch_person(sess, user_id, display_name, cache, workers, full, counts):
     seq0 = sess.get("_refreshed_seq", 0)
     errors = []
     sections = {}
@@ -344,9 +355,21 @@ def fetch_person(sess, user_id, display_name, cache, workers, full=False, counts
     sections["journal_note_texts"] = {"%s:%s" % (k.split(":")[1], k.split(":", 2)[2]): v
                                       for k, v in results.items() if k.startswith("note:")}
     sections.update(fetch_extra(sess, errors))
-    # a refresh resets the selected person: anything fetched after it may be the owner's
-    if sess.get("_refreshed_seq", 0) != seq0:
-        raise RetryNeeded("session refreshed during fetch")
+
+    # Positive check that this is still the right person's data: a refresh selects the
+    # owner again, and records must never be saved under someone else's name.
+    selected = ((get_userinfo(sess) or {}).get("selectedUser") or {}).get("id")
+    if sess.get("_refreshed_seq", 0) != seq0 or selected != user_id:
+        raise RetryNeeded("session no longer on this person after fetch")
+
+    # a journal gets new ids on every update: drop cached versions that no longer exist
+    if len(sections["journals"]) >= sections["_counts"]["journals"]["full"]:
+        for k in [k for k in cache if k.split(":")[0] in ("ejournal", "ejnotes", "note")
+                  and k.split(":")[1] not in sections["journals"]]:
+            del cache[k]
+
+    sections["_denied"] = sorted(label[7:] for label, _ in errors if label.startswith("denied:"))
     for label, err in errors:
-        log("ERROR", display_name, f"fetch {label[:60]}: {err}")
+        if not label.startswith("denied:"):  # cli logs those once, when the set changes
+            log("ERROR", display_name, f"fetch {label[:60]}: {err}")
     return sections
